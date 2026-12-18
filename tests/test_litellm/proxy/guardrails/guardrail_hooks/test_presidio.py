@@ -3508,3 +3508,23 @@ async def test_escaped_value_in_tool_arguments_matches_prose_and_round_trips():
     assert list(pii_tokens.values()) == [address]
     masked_args = out["messages"][1]["tool_calls"][0]["function"]["arguments"]
     assert json.loads(_OPTIONAL_PresidioPIIMasking._unmask_pii_json(masked_args, pii_tokens)) == {"to": address}
+
+
+@pytest.mark.asyncio
+async def test_analyze_calls_share_the_session_without_queueing():
+    """The session lock was held for the whole request, so a long agent history was analysed one message at a time."""
+    guardrail = _OPTIONAL_PresidioPIIMasking(mock_testing=True)
+    inside = 0
+    peak = 0
+
+    async def use_session():
+        nonlocal inside, peak
+        async with guardrail._get_session_iterator():
+            inside += 1
+            peak = max(peak, inside)
+            await asyncio.sleep(0.01)
+            inside -= 1
+
+    await asyncio.gather(*(use_session() for _ in range(3)))
+    await guardrail._close_http_session()
+    assert peak == 3
