@@ -17,6 +17,7 @@ import secrets
 import threading
 from collections.abc import AsyncGenerator, Sequence
 from contextlib import asynccontextmanager
+from contextvars import ContextVar
 from datetime import datetime
 from typing import TYPE_CHECKING, Any, Final, Literal, Optional, TypedDict, cast
 
@@ -81,6 +82,8 @@ _LEGACY_FUNCTION_CALL: Final = -(10**9)
 _TOKEN_KEY: Final = (
     os.environ.get("PRESIDIO_TOKEN_SECRET") or os.environ.get("LITELLM_MASTER_KEY") or secrets.token_hex(32)
 ).encode()
+# Set while masking tool-call arguments, where the text is the inside of JSON strings.
+_IN_JSON_ARGUMENTS: Final[ContextVar[bool]] = ContextVar("presidio_in_json_arguments", default=False)
 if not os.environ.get("PRESIDIO_TOKEN_SECRET"):
     verbose_proxy_logger.warning("PRESIDIO_TOKEN_SECRET is unset; PII tokens use a fallback key")
 
@@ -734,11 +737,28 @@ class _OPTIONAL_PresidioPIIMasking(CustomGuardrail):
             start = ar["start"]
             end = ar["end"]
             entity_type = str(getattr(ar["entity_type"], "value", ar["entity_type"]))
-            replacement = self._stable_token(entity_type, text[start:end], pii_tokens)
-            pii_tokens[replacement] = text[start:end]
+            value = self._json_unescaped(text[start:end]) if _IN_JSON_ARGUMENTS.get() else text[start:end]
+            replacement = self._stable_token(entity_type, value, pii_tokens)
+            pii_tokens[replacement] = value
             new_text = new_text[:start] + replacement + new_text[end:]
             masked_entity_count[entity_type] = masked_entity_count.get(entity_type, 0) + 1
         return new_text
+
+    @staticmethod
+    def _json_unescaped(value: str) -> str:
+        """Decode JSON escapes so a value gets the same token, and restores cleanly, as it does in prose."""
+        try:
+            decoded: Final = json.loads(f'"{value}"')
+        except ValueError:
+            return value
+        return decoded if isinstance(decoded, str) else value
+
+    async def _check_pii_in_arguments(self, **kwargs: Any) -> str:
+        reset: Final = _IN_JSON_ARGUMENTS.set(True)
+        try:
+            return await self.check_pii(**kwargs)
+        finally:
+            _IN_JSON_ARGUMENTS.reset(reset)
 
     @staticmethod
     def _stable_token(entity_type: str, value: str, pii_tokens: dict[str, str]) -> str:
@@ -997,7 +1017,7 @@ class _OPTIONAL_PresidioPIIMasking(CustomGuardrail):
                     args = (call.get("function") or {}).get("arguments")
                     if isinstance(args, str) and args:
                         tasks.append(
-                            self.check_pii(
+                            self._check_pii_in_arguments(
                                 text=args,
                                 output_parse_pii=self.output_parse_pii,
                                 presidio_config=presidio_config,
@@ -1008,7 +1028,7 @@ class _OPTIONAL_PresidioPIIMasking(CustomGuardrail):
                 legacy_args = (m.get("function_call") or {}).get("arguments")
                 if isinstance(legacy_args, str) and legacy_args:
                     tasks.append(
-                        self.check_pii(
+                        self._check_pii_in_arguments(
                             text=legacy_args,
                             output_parse_pii=self.output_parse_pii,
                             presidio_config=presidio_config,
@@ -1206,7 +1226,7 @@ class _OPTIONAL_PresidioPIIMasking(CustomGuardrail):
             sub = text[i:]
             if not sub.startswith("<"):
                 continue
-            matches = [t for t in pii_tokens if t != sub and t.startswith(sub) and len(sub) > t.find("_") + 2]
+            matches = [t for t in pii_tokens if t != sub and t.startswith(sub) and len(sub) > t.rfind("_") + 2]
             if len(matches) == 1:
                 text = text[:i] + pii_tokens[matches[0]]
                 break

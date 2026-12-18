@@ -3478,3 +3478,33 @@ def test_tool_arguments_stay_valid_json_after_unmasking():
     args = json.dumps({"client": "<ORGANIZATION_abcdef>"})
     out = _OPTIONAL_PresidioPIIMasking._unmask_pii_json(args, tokens)
     assert json.loads(out) == {"client": 'Kapoor "KLP" LLP'}
+
+
+@pytest.mark.asyncio
+async def test_escaped_value_in_tool_arguments_matches_prose_and_round_trips():
+    """A multi-line address inside argument JSON got its own token and came back with a literal backslash-n."""
+    guardrail = _OPTIONAL_PresidioPIIMasking(
+        presidio_analyzer_api_base="http://test-analyzer/",
+        presidio_anonymizer_api_base="http://test-anonymizer/",
+        output_parse_pii=True,
+        guardrail_name="client-pii",
+        event_hook="pre_call",
+        default_on=True,
+    )
+    address = '12 "Old" Road\nPune'
+    args = json.dumps({"to": address})
+    call = {"id": "t1", "type": "function", "function": {"name": "send", "arguments": args}}
+    data = {
+        "messages": [
+            {"role": "user", "content": f"Post it to {address}"},
+            {"role": "assistant", "content": None, "tool_calls": [call]},
+        ],
+        "metadata": {},
+    }
+    with _stub_analyzer(guardrail, {address: "LOCATION", json.dumps(address)[1:-1]: "LOCATION"}):
+        out = await guardrail.async_pre_call_hook(user_api_key_dict=None, cache=None, data=data, call_type="completion")
+
+    pii_tokens = out["metadata"]["pii_tokens"]
+    assert list(pii_tokens.values()) == [address]
+    masked_args = out["messages"][1]["tool_calls"][0]["function"]["arguments"]
+    assert json.loads(_OPTIONAL_PresidioPIIMasking._unmask_pii_json(masked_args, pii_tokens)) == {"to": address}
