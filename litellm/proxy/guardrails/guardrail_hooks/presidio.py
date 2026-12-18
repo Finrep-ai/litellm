@@ -9,7 +9,11 @@
 
 
 import asyncio
+import hashlib
+import hmac
 import json
+import os
+import secrets
 import threading
 from collections.abc import AsyncGenerator, Sequence
 from contextlib import asynccontextmanager
@@ -69,6 +73,16 @@ class _PresidioAnonymizeResponse(TypedDict):
 
 
 _LoopSemaphores = dict[asyncio.AbstractEventLoop, asyncio.Semaphore]
+
+
+
+_LEGACY_FUNCTION_CALL: Final = -(10**9)
+# Shared across workers and restarts so a value keeps its token between agent steps.
+_TOKEN_KEY: Final = (
+    os.environ.get("PRESIDIO_TOKEN_SECRET") or os.environ.get("LITELLM_MASTER_KEY") or secrets.token_hex(32)
+).encode()
+if not os.environ.get("PRESIDIO_TOKEN_SECRET"):
+    verbose_proxy_logger.warning("PRESIDIO_TOKEN_SECRET is unset; PII tokens use a fallback key")
 
 
 def _json_escaped_len(text: str) -> int:
@@ -692,11 +706,8 @@ class _OPTIONAL_PresidioPIIMasking(CustomGuardrail):
         request_data: dict | None,
         masked_entity_count: dict[str, int],
     ) -> str:
-        # output_parse_pii is True — we need sequentially numbered
-        # tokens and a pii_tokens mapping for later unmasking.
-        # Use analyze_results positions (which reference the ORIGINAL
-        # text) instead of anonymizer items (which reference the output).
-        new_text = text
+        # Tokens are keyed hashes of (type, value): the same value maps to the same token in every
+        # message, worker and agent step, so the model sees one name per entity and history stays cacheable.
         if request_data is None:
             verbose_proxy_logger.warning(
                 "Presidio anonymize_text called without request_data — "
@@ -710,30 +721,34 @@ class _OPTIONAL_PresidioPIIMasking(CustomGuardrail):
             request_data["metadata"]["pii_tokens"] = {}
         pii_tokens: Final = request_data["metadata"]["pii_tokens"]
 
-        # Assign sequence numbers in forward (left-to-right) order so
-        # that <PERSON_1> is the first entity in the text, etc.
-        sorted_forward: Final = sorted(analyze_results, key=lambda x: x["start"])
-        seq_map: Final = {}
-        for idx, ar in enumerate(sorted_forward, start=1):
-            seq_map[(ar["start"], ar["end"])] = idx
+        spans: Final[list[dict]] = []
+        for ar in sorted(analyze_results, key=lambda x: (x["start"], -(x["end"] - x["start"]))):
+            if spans and ar["start"] < spans[-1]["end"]:
+                # Dropping a partly overlapping span would send its tail to the provider unmasked.
+                spans[-1]["end"] = max(spans[-1]["end"], ar["end"])
+                continue
+            spans.append({"start": ar["start"], "end": ar["end"], "entity_type": ar["entity_type"]})
 
-        # Apply replacements in reverse order by start position so
-        # that replacing later spans first does not shift earlier
-        # coordinates in the original text.
-        for ar in reversed(sorted_forward):
+        new_text = text
+        for ar in reversed(spans):
             start = ar["start"]
             end = ar["end"]
-            entity_type = ar["entity_type"]
-            replacement = f"<{entity_type}>"
-            seq = seq_map[(start, end)]
-            if replacement.endswith(">"):
-                replacement = f"{replacement[:-1]}_{seq}>"
-            else:
-                replacement = f"{replacement}_{seq}"
+            entity_type = str(getattr(ar["entity_type"], "value", ar["entity_type"]))
+            replacement = self._stable_token(entity_type, text[start:end], pii_tokens)
             pii_tokens[replacement] = text[start:end]
             new_text = new_text[:start] + replacement + new_text[end:]
             masked_entity_count[entity_type] = masked_entity_count.get(entity_type, 0) + 1
         return new_text
+
+    @staticmethod
+    def _stable_token(entity_type: str, value: str, pii_tokens: dict[str, str]) -> str:
+        """Return the token for a value, lengthening the hash only if it collides with another value."""
+        digest: Final = hmac.new(_TOKEN_KEY, f"{entity_type}\x00{value}".encode(), hashlib.sha256).hexdigest()
+        for length in (6, 10, 16, 64):
+            token = f"<{entity_type}_{digest[:length]}>"
+            if pii_tokens.get(token, value) == value:
+                return token
+        return token
 
     async def anonymize_text(
         self,
@@ -750,6 +765,11 @@ class _OPTIONAL_PresidioPIIMasking(CustomGuardrail):
             # If there are no detections after filtering, return the original text
             if isinstance(analyze_results, list) and len(analyze_results) == 0:
                 return text
+
+            if output_parse_pii and isinstance(analyze_results, list):
+                return self._finalize_presidio_anonymize_numbered_tokens(
+                    text, analyze_results, request_data, masked_entity_count
+                )
 
             redacted_text: Final = await self._post_presidio_anonymize(text, analyze_results)
             if redacted_text is None:
@@ -949,8 +969,6 @@ class _OPTIONAL_PresidioPIIMasking(CustomGuardrail):
 
             for msg_idx, m in enumerate(messages):
                 content = m.get("content", None)
-                if content is None:
-                    continue
                 if isinstance(content, str):
                     tasks.append(
                         self.check_pii(
@@ -975,6 +993,29 @@ class _OPTIONAL_PresidioPIIMasking(CustomGuardrail):
                             )
                         )
                         task_mappings.append((msg_idx, int(content_idx)))
+                for call_idx, call in enumerate(m.get("tool_calls") or []):
+                    args = (call.get("function") or {}).get("arguments")
+                    if isinstance(args, str) and args:
+                        tasks.append(
+                            self.check_pii(
+                                text=args,
+                                output_parse_pii=self.output_parse_pii,
+                                presidio_config=presidio_config,
+                                request_data=data,
+                            )
+                        )
+                        task_mappings.append((msg_idx, -1 - call_idx))
+                legacy_args = (m.get("function_call") or {}).get("arguments")
+                if isinstance(legacy_args, str) and legacy_args:
+                    tasks.append(
+                        self.check_pii(
+                            text=legacy_args,
+                            output_parse_pii=self.output_parse_pii,
+                            presidio_config=presidio_config,
+                            request_data=data,
+                        )
+                    )
+                    task_mappings.append((msg_idx, _LEGACY_FUNCTION_CALL))
 
             responses: Final = await asyncio.gather(*tasks)
 
@@ -983,6 +1024,12 @@ class _OPTIONAL_PresidioPIIMasking(CustomGuardrail):
                 mapping = task_mappings[task_idx]
                 msg_idx = cast(int, mapping[0])
                 content_idx_optional = cast(int | None, mapping[1])
+                if content_idx_optional == _LEGACY_FUNCTION_CALL:
+                    messages[msg_idx]["function_call"]["arguments"] = r
+                    continue
+                if content_idx_optional is not None and content_idx_optional < 0:
+                    messages[msg_idx]["tool_calls"][-1 - content_idx_optional]["function"]["arguments"] = r
+                    continue
                 content = messages[msg_idx].get("content", None)
                 if content is None:
                     continue
@@ -1153,16 +1200,23 @@ class _OPTIONAL_PresidioPIIMasking(CustomGuardrail):
         for token, original_text in pii_tokens.items():
             if token in text:
                 text = text.replace(token, original_text)
-            else:
-                # FALLBACK: Handle truncated tokens (token cut off by max_tokens)
-                # Only check at the very end of the text.
-                min_overlap = min(20, len(token) // 2)
-                for i in range(max(0, len(text) - len(token)), len(text)):
-                    sub = text[i:]
-                    if token.startswith(sub) and len(sub) >= min_overlap:
-                        text = text[:i] + original_text
-                        break
+        # FALLBACK: a token cut off by max_tokens at the very end of the text. Tokens of one type share
+        # their "<TYPE_" prefix, so restore only when the cut-off tail matches exactly one token.
+        for i in range(max(0, len(text) - 64), len(text)):
+            sub = text[i:]
+            if not sub.startswith("<"):
+                continue
+            matches = [t for t in pii_tokens if t != sub and t.startswith(sub) and len(sub) > t.find("_") + 2]
+            if len(matches) == 1:
+                text = text[:i] + pii_tokens[matches[0]]
+                break
         return text
+
+    @classmethod
+    def _unmask_pii_json(cls, args: str, pii_tokens: dict[str, str]) -> str:
+        """Unmask tokens inside JSON tool arguments, escaping each value so the JSON stays valid."""
+        escaped: Final = {t: json.dumps(v, ensure_ascii=False)[1:-1] for t, v in pii_tokens.items()}
+        return cls._unmask_pii_text(args, escaped)
 
     @staticmethod
     def _is_anthropic_message_response(
@@ -1272,7 +1326,7 @@ class _OPTIONAL_PresidioPIIMasking(CustomGuardrail):
                         args = function.arguments
                         if isinstance(args, str):
                             if mode == "unmask":
-                                function.arguments = self._unmask_pii_text(args, pii_tokens)
+                                function.arguments = self._unmask_pii_json(args, pii_tokens)
                             elif mode == "mask":
                                 function.arguments = await self.check_pii(
                                     text=args,
@@ -1287,7 +1341,7 @@ class _OPTIONAL_PresidioPIIMasking(CustomGuardrail):
                 args = function_call.arguments
                 if isinstance(args, str):
                     if mode == "unmask":
-                        function_call.arguments = self._unmask_pii_text(args, pii_tokens)
+                        function_call.arguments = self._unmask_pii_json(args, pii_tokens)
                     elif mode == "mask":
                         function_call.arguments = await self.check_pii(
                             text=args,

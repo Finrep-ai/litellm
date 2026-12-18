@@ -7719,3 +7719,26 @@ def test_stamped_model_access_groups_survive_the_litellm_metadata_merge():
     }
 
     assert get_litellm_metadata_from_kwargs(kwargs)[MODEL_ACCESS_GROUP_METADATA_KEY] == ["tier-a"]
+
+
+def test_request_naming_unloaded_guardrail_is_rejected(monkeypatch):
+    """A request asking for a missing masking guardrail must fail rather than go out unmasked."""
+    from fastapi import HTTPException
+
+    from litellm.proxy import litellm_pre_call_utils as pre_call
+    from litellm.proxy.guardrails.guardrail_registry import IN_MEMORY_GUARDRAIL_HANDLER
+
+    monkeypatch.setattr(
+        IN_MEMORY_GUARDRAIL_HANDLER, "list_in_memory_guardrails", lambda: [{"guardrail_name": "client-pii"}]
+    )
+    pre_call._reject_unknown_request_guardrails(["client-pii"])
+    pre_call._reject_unknown_request_guardrails([{"client-pii": {}}])
+    with pytest.raises(HTTPException) as err:
+        pre_call._reject_unknown_request_guardrails(["client-pii", "client-typo"])
+    assert err.value.status_code == 400
+    with pytest.raises(HTTPException):
+        pre_call._reject_unknown_request_guardrails("client-pii")
+
+    data = {"guardrails": ["client-typo"], "metadata": {}}
+    with pytest.raises(HTTPException):
+        asyncio.run(pre_call.move_guardrails_to_metadata(data, "metadata", UserAPIKeyAuth()))

@@ -4,6 +4,7 @@ Tests PII detection and masking for different message formats
 """
 
 import asyncio
+import json
 from contextlib import asynccontextmanager
 from unittest.mock import MagicMock, patch
 
@@ -2671,11 +2672,11 @@ async def test_anonymize_text_uses_correct_positions_with_parse_pii():
     assert "john@example.com" in token_values
     assert "555-867-5309" in token_values
 
-    # Tokens must be numbered in left-to-right order of appearance:
-    # PERSON (pos 11) → _1, EMAIL_ADDRESS (pos 35) → _2, PHONE_NUMBER (pos 59) → _3
-    assert pii_tokens.get("<PERSON_1>") == "John Smith"
-    assert pii_tokens.get("<EMAIL_ADDRESS_2>") == "john@example.com"
-    assert pii_tokens.get("<PHONE_NUMBER_3>") == "555-867-5309"
+    by_value = {v: k for k, v in pii_tokens.items()}
+    assert by_value["John Smith"].startswith("<PERSON_")
+    assert by_value["john@example.com"].startswith("<EMAIL_ADDRESS_")
+    assert by_value["555-867-5309"].startswith("<PHONE_NUMBER_")
+    assert result == f"My name is {by_value['John Smith']}, my email is {by_value['john@example.com']}, phone {by_value['555-867-5309']}"
 
 
 def test_unmask_sse_bytes_chunk_replaces_text_delta():
@@ -3065,11 +3066,11 @@ async def test_output_parse_pii_numbered_tokens_across_chunks():
             presidio_config=None,
             request_data=request_data,
         )
-    assert masked.count("<CREDIT_CARD_1>") == 1
-    assert masked.count("<CREDIT_CARD_2>") == 1
     pii_tokens = request_data["metadata"]["pii_tokens"]
-    assert pii_tokens["<CREDIT_CARD_1>"] == CHUNK_MARKER_ONE
-    assert pii_tokens["<CREDIT_CARD_2>"] == CHUNK_MARKER_TWO
+    by_value = {v: k for k, v in pii_tokens.items()}
+    assert set(by_value) == {CHUNK_MARKER_ONE, CHUNK_MARKER_TWO}
+    assert masked.count(by_value[CHUNK_MARKER_ONE]) == 1
+    assert masked.count(by_value[CHUNK_MARKER_TWO]) == 1
 
 
 @pytest.mark.asyncio
@@ -3380,3 +3381,100 @@ async def test_chunk_fanout_bound_is_shared_across_concurrent_calls():
         )
     assert state["peak"] >= 2
     assert state["peak"] <= PRESIDIO_ANALYZE_CHUNK_CONCURRENCY
+
+
+def _stub_analyzer(guardrail, names: dict[str, str]):
+    """Patch analyze_text to find fixed names, so masking can be checked without a Presidio server."""
+    import re
+
+    async def fake_analyze(text, presidio_config, request_data):
+        return [
+            {"start": m.start(), "end": m.end(), "entity_type": kind, "score": 0.9}
+            for name, kind in names.items()
+            for m in re.finditer(re.escape(name), text)
+        ]
+
+    return patch.object(guardrail, "analyze_text", side_effect=fake_analyze)
+
+
+@pytest.mark.asyncio
+async def test_pre_call_gives_one_token_per_value_across_messages_and_masks_tool_arguments():
+    """An agent history must show each name as one token everywhere, including earlier tool-call arguments."""
+    guardrail = _OPTIONAL_PresidioPIIMasking(
+        presidio_analyzer_api_base="http://test-analyzer/",
+        presidio_anonymizer_api_base="http://test-anonymizer/",
+        output_parse_pii=True,
+        pii_entities_config={"PERSON": "MASK", "ORGANIZATION": "MASK"},
+        guardrail_name="client-pii",
+        event_hook="pre_call",
+        default_on=True,
+    )
+    data = {
+        "messages": [
+            {"role": "user", "content": "Raman Steel is audited by Kapoor LLP. Ask Priya Nair."},
+            {
+                "role": "assistant",
+                "content": None,
+                "tool_calls": [
+                    {"id": "t1", "type": "function", "function": {"name": "search", "arguments": '{"q": "Raman Steel revenue"}'}}
+                ],
+            },
+            {"role": "tool", "tool_call_id": "t1", "content": "Priya Nair signed for Kapoor LLP; Raman Steel revenue 12 cr."},
+            {"role": "user", "content": [{"type": "text", "text": "Copy Priya Nair on the reply."}]},
+        ],
+        "metadata": {},
+    }
+    names = {"Raman Steel": "ORGANIZATION", "Kapoor LLP": "ORGANIZATION", "Priya Nair": "PERSON"}
+    with _stub_analyzer(guardrail, names):
+        out = await guardrail.async_pre_call_hook(user_api_key_dict=None, cache=None, data=data, call_type="completion")
+
+    import json
+
+    sent = json.dumps(out["messages"])
+    assert not any(name in sent for name in names)
+    pii_tokens = out["metadata"]["pii_tokens"]
+    assert sorted(pii_tokens.values()) == sorted(names)
+    raman = next(t for t, v in pii_tokens.items() if v == "Raman Steel")
+    assert raman in out["messages"][0]["content"] and raman in out["messages"][2]["content"]
+    assert out["messages"][1]["tool_calls"][0]["function"]["arguments"] == '{"q": "%s revenue"}' % raman
+    priya = next(t for t, v in pii_tokens.items() if v == "Priya Nair")
+    assert out["messages"][3]["content"][0]["text"] == f"Copy {priya} on the reply."
+
+
+@pytest.mark.asyncio
+async def test_stable_tokens_do_not_collide_between_values():
+    """Two values whose short hashes clash must still get distinct tokens, so unmasking restores the right one."""
+    pii_tokens = {}
+    first = _OPTIONAL_PresidioPIIMasking._stable_token("PERSON", "A", pii_tokens)
+    pii_tokens[first] = "someone else"
+    second = _OPTIONAL_PresidioPIIMasking._stable_token("PERSON", "A", pii_tokens)
+    assert second != first and second.startswith("<PERSON_")
+
+
+def test_partly_overlapping_spans_are_masked_as_one():
+    """Dropping the second of two overlapping spans used to leave its tail unmasked."""
+    guard = _OPTIONAL_PresidioPIIMasking(mock_testing=True)
+    text = "Priya Nair Holdings paid"
+    results = [
+        {"start": 0, "end": 10, "entity_type": "PERSON"},
+        {"start": 6, "end": 19, "entity_type": "ORGANIZATION"},
+    ]
+    out = guard._finalize_presidio_anonymize_numbered_tokens(text, results, {}, {})
+    assert "Holdings" not in out and "Nair" not in out
+    assert out.endswith(" paid")
+
+
+def test_truncated_token_restores_only_an_unambiguous_match():
+    """Every person token starts with <PERSON_, so a bare prefix must not pick an arbitrary person."""
+    tokens = {"<PERSON_aaaaaa>": "Asha Rao", "<PERSON_bbbbbb>": "Vikram Shah"}
+    unmask = _OPTIONAL_PresidioPIIMasking._unmask_pii_text
+    assert unmask("Signed by <PERSON_", tokens) == "Signed by <PERSON_"
+    assert unmask("Signed by <PERSON_bb", tokens) == "Signed by Vikram Shah"
+
+
+def test_tool_arguments_stay_valid_json_after_unmasking():
+    """A real value with quotes was pasted raw into argument JSON and broke the tool call."""
+    tokens = {"<ORGANIZATION_abcdef>": 'Kapoor "KLP" LLP'}
+    args = json.dumps({"client": "<ORGANIZATION_abcdef>"})
+    out = _OPTIONAL_PresidioPIIMasking._unmask_pii_json(args, tokens)
+    assert json.loads(out) == {"client": 'Kapoor "KLP" LLP'}
