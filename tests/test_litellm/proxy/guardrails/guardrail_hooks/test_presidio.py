@@ -3528,3 +3528,140 @@ async def test_analyze_calls_share_the_session_without_queueing():
     await asyncio.gather(*(use_session() for _ in range(3)))
     await guardrail._close_http_session()
     assert peak == 3
+
+
+def _restoring_guardrail():
+    return _OPTIONAL_PresidioPIIMasking(
+        presidio_analyzer_api_base="http://test-analyzer/",
+        presidio_anonymizer_api_base="http://test-anonymizer/",
+        output_parse_pii=True,
+        guardrail_name="client-pii",
+        event_hook="pre_call",
+        default_on=True,
+    )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "data",
+    [
+        {"model": "m", "input": "Summarise Raman Steel's audit"},
+        {"model": "m", "input": ["Raman Steel"], "encoding_format": "float"},
+    ],
+)
+async def test_guarded_request_without_messages_is_refused(data):
+    """Responses-API and embeddings requests carry no messages, so they used to pass unmasked."""
+    with pytest.raises(GuardrailRaisedException, match="none to mask"):
+        await _restoring_guardrail().async_pre_call_hook(
+            user_api_key_dict=None, cache=None, data=data, call_type="completion"
+        )
+
+
+@pytest.mark.asyncio
+async def test_guarded_request_with_an_image_part_is_refused():
+    """An image or file part cannot be masked, so it would reach the provider as sent."""
+    guardrail = _restoring_guardrail()
+    data = {
+        "messages": [
+            {
+                "role": "user",
+                "content": [
+                    {"type": "text", "text": "Raman Steel's invoice"},
+                    {"type": "image_url", "image_url": {"url": "data:image/png;base64,AAAA"}},
+                ],
+            }
+        ],
+        "metadata": {},
+    }
+    with _stub_analyzer(guardrail, {"Raman Steel": "ORGANIZATION"}), pytest.raises(GuardrailRaisedException, match="non-text"):
+        await guardrail.async_pre_call_hook(user_api_key_dict=None, cache=None, data=data, call_type="completion")
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("response_format", [{"type": "json_schema", "json_schema": {"name": "x"}}, None])
+async def test_structured_reply_restores_values_as_valid_json(response_format):
+    """A name with a quote or backslash was pasted raw into a JSON reply and broke structured output."""
+    from litellm.types.utils import Choices, Message, ModelResponse
+
+    guardrail = _restoring_guardrail()
+    name = 'Kapoor "KLP" \\ Sons'
+    token = "<ORGANIZATION_abcdef>"
+    request_data = {"metadata": {"pii_tokens": {token: name}}, "response_format": response_format}
+    response = ModelResponse(choices=[Choices(message=Message(content=json.dumps({"auditor": token})))])
+    await guardrail._process_response_for_pii(response=response, request_data=request_data, mode="unmask")
+    assert json.loads(response.choices[0].message.content) == {"auditor": name}
+
+
+@pytest.mark.asyncio
+async def test_plain_text_reply_restores_values_unescaped():
+    """Prose replies must show the real name as written, without JSON escapes."""
+    from litellm.types.utils import Choices, Message, ModelResponse
+
+    name = 'Kapoor "KLP" Sons'
+    request_data = {"metadata": {"pii_tokens": {"<ORGANIZATION_abcdef>": name}}}
+    response = ModelResponse(choices=[Choices(message=Message(content="Audited by <ORGANIZATION_abcdef>."))])
+    await _restoring_guardrail()._process_response_for_pii(response=response, request_data=request_data, mode="unmask")
+    assert response.choices[0].message.content == f"Audited by {name}."
+
+
+@pytest.mark.asyncio
+async def test_stuck_analyzer_blocks_the_call():
+    """aiohttp's five-minute default held a request that long; the session timeout must apply and fail closed."""
+    from litellm.proxy.guardrails.guardrail_hooks import presidio as presidio_mod
+
+    guardrail = _restoring_guardrail()
+    async with guardrail._get_session_iterator() as session:
+        assert session.timeout.total == presidio_mod._ANALYZE_TIMEOUT.total <= 60
+
+    class _Hung:
+        def post(self, *args, **kwargs):
+            raise asyncio.TimeoutError
+
+    @asynccontextmanager
+    async def hung_session():
+        yield _Hung()
+
+    with patch.object(guardrail, "_get_session_iterator", hung_session), pytest.raises(Exception, match="TimeoutError"):
+        await guardrail.check_pii(
+            text="Raman Steel", output_parse_pii=True, presidio_config=None, request_data={"metadata": {}}
+        )
+    await guardrail._close_http_session()
+
+
+@pytest.mark.asyncio
+async def test_span_across_json_strings_keeps_tool_arguments_valid():
+    """A detected span that crosses a closing quote used to replace JSON structure and break the arguments."""
+    guardrail = _restoring_guardrail()
+    args = json.dumps({"payee": 'Priya "P" Nair', "bank": "HDFC Bank", "acct": 50100123456789})
+    start = args.index("Nair")
+    end = args.index("HDFC") + len("HDFC")
+    acct = args.index("50100123456789")
+
+    async def fake_analyze(text, presidio_config, request_data):
+        return [
+            {"start": start, "end": end, "entity_type": "PERSON", "score": 0.9},
+            {"start": acct, "end": acct + 14, "entity_type": "BANK_ACCOUNT", "score": 0.9},
+        ]
+
+    call = {"id": "t1", "type": "function", "function": {"name": "pay", "arguments": args}}
+    data = {"messages": [{"role": "assistant", "content": None, "tool_calls": [call]}], "metadata": {}}
+    with patch.object(guardrail, "analyze_text", side_effect=fake_analyze):
+        out = await guardrail.async_pre_call_hook(user_api_key_dict=None, cache=None, data=data, call_type="completion")
+
+    masked = out["messages"][0]["tool_calls"][0]["function"]["arguments"]
+    assert len(json.loads(masked)) == 3
+    assert "Nair" not in masked and "HDFC" not in masked and "50100123456789" not in masked
+    pii_tokens = out["metadata"]["pii_tokens"]
+    assert sorted(pii_tokens.values()) == ["50100123456789", "HDFC", "Nair", "bank"]
+    restored = json.loads(_OPTIONAL_PresidioPIIMasking._unmask_pii_json(masked, pii_tokens))
+    assert restored == {"payee": 'Priya "P" Nair', "bank": "HDFC Bank", "acct": "50100123456789"}
+
+
+def test_span_ending_inside_an_escape_takes_the_whole_escape():
+    """Cutting \\" in half would leave a bare quote that closes the string early."""
+    from litellm.proxy.guardrails.guardrail_hooks.presidio import _json_safe_pieces, _json_string_layout
+
+    text = json.dumps({"payee": 'Priya "P" Nair'})
+    start = text.index("Priya")
+    end = text.index('\\"') + 1
+    assert _json_safe_pieces(text, _json_string_layout(text), start, end) == [(start, end + 1, False)]

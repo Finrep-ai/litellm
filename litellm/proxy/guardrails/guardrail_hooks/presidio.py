@@ -84,6 +84,9 @@ _TOKEN_KEY: Final = (
 ).encode()
 # Set while masking tool-call arguments, where the text is the inside of JSON strings.
 _IN_JSON_ARGUMENTS: Final[ContextVar[bool]] = ContextVar("presidio_in_json_arguments", default=False)
+# A stuck analyzer must block the call quickly, not hold it for aiohttp's five-minute default.
+_ANALYZE_TIMEOUT: Final = aiohttp.ClientTimeout(total=float(os.environ.get("PRESIDIO_ANALYZE_TIMEOUT_SECONDS") or 60))
+_JSON_STRUCTURAL: Final = frozenset('{}[],:" \t\r\n')
 if not os.environ.get("PRESIDIO_TOKEN_SECRET"):
     verbose_proxy_logger.warning("PRESIDIO_TOKEN_SECRET is unset; PII tokens use a fallback key")
 
@@ -95,6 +98,63 @@ def _json_escaped_len(text: str) -> int:
     3-byte UTF-8 character can occupy 6+ bytes on the wire).
     """
     return len(json.dumps(text).encode("utf-8")) - 2  # strip the surrounding quotes
+
+
+def _json_string_layout(text: str) -> tuple[list[bool], list[tuple[int, int] | None]]:
+    """Mark which characters sit inside JSON strings, and the escape sequence each one belongs to."""
+    inside: Final = [False] * len(text)
+    escape: Final[list[tuple[int, int] | None]] = [None] * len(text)
+    in_string, i = False, 0
+    while i < len(text):
+        ch = text[i]
+        if not in_string:
+            in_string = ch == '"'
+            i += 1
+        elif ch == '"':
+            in_string = False
+            i += 1
+        elif ch == "\\":
+            end = min(len(text), i + (6 if text[i + 1 : i + 2] == "u" else 2))
+            for j in range(i, end):
+                inside[j], escape[j] = True, (i, end)
+            i = end
+        else:
+            inside[i] = True
+            i += 1
+    return inside, escape
+
+
+def _json_safe_pieces(
+    text: str, layout: tuple[list[bool], list[tuple[int, int] | None]], start: int, end: int
+) -> list[tuple[int, int, bool]]:
+    """Split a span in JSON text into (start, end, quote) pieces that never cover structural characters.
+
+    Pieces inside strings are widened to whole escape sequences; bare literals such as numbers get quote=True.
+    """
+    inside, escape = layout
+    pieces: Final[list[tuple[int, int, bool]]] = []
+    i = start
+    while i < end:
+        if inside[i]:
+            j = i
+            while j < end and inside[j]:
+                j += 1
+            s, e = i, j
+            if escape[s] is not None:
+                s = escape[s][0]
+            if escape[e - 1] is not None:
+                e = max(e, escape[e - 1][1])
+            pieces.append((s, e, False))
+            i = e
+        elif text[i] in _JSON_STRUCTURAL:
+            i += 1
+        else:
+            j = i
+            while j < end and not inside[j] and text[j] not in _JSON_STRUCTURAL:
+                j += 1
+            pieces.append((i, j, True))
+            i = j
+    return pieces
 
 
 class _OPTIONAL_PresidioPIIMasking(CustomGuardrail):
@@ -248,7 +308,7 @@ class _OPTIONAL_PresidioPIIMasking(CustomGuardrail):
             # analyze call in the worker one at a time.
             async with self._session_lock:
                 if self._http_session is None or self._http_session.closed:
-                    self._http_session = aiohttp.ClientSession()
+                    self._http_session = aiohttp.ClientSession(timeout=_ANALYZE_TIMEOUT)
                 session: Final = self._http_session
             yield session
         else:
@@ -256,7 +316,7 @@ class _OPTIONAL_PresidioPIIMasking(CustomGuardrail):
             # This avoids "attached to a different loop" or "no running event loop" errors
             # when accessing the shared session created in the main loop
             if current_loop not in self._loop_sessions or self._loop_sessions[current_loop].closed:
-                self._loop_sessions[current_loop] = aiohttp.ClientSession()
+                self._loop_sessions[current_loop] = aiohttp.ClientSession(timeout=_ANALYZE_TIMEOUT)
             yield self._loop_sessions[current_loop]
 
     async def _close_http_session(self) -> None:
@@ -735,15 +795,25 @@ class _OPTIONAL_PresidioPIIMasking(CustomGuardrail):
                 continue
             spans.append({"start": ar["start"], "end": ar["end"], "entity_type": ar["entity_type"]})
 
-        new_text = text
-        for ar in reversed(spans):
-            start = ar["start"]
-            end = ar["end"]
+        in_json: Final = _IN_JSON_ARGUMENTS.get()
+        layout: Final = _json_string_layout(text) if in_json else ([], [])
+        pieces: Final[list[tuple[int, int, bool, str]]] = []
+        for ar in spans:
             entity_type = str(getattr(ar["entity_type"], "value", ar["entity_type"]))
-            value = self._json_unescaped(text[start:end]) if _IN_JSON_ARGUMENTS.get() else text[start:end]
+            # In tool arguments a token must never replace JSON structure, or the arguments stop parsing.
+            parts = _json_safe_pieces(text, layout, ar["start"], ar["end"]) if in_json else [(ar["start"], ar["end"], False)]
+            for start, end, quote in parts:
+                if pieces and start < pieces[-1][1]:
+                    last = pieces.pop()
+                    start, end, quote = last[0], max(end, last[1]), last[2] or quote
+                pieces.append((start, end, quote, entity_type))
+
+        new_text = text
+        for start, end, quote, entity_type in reversed(pieces):
+            value = self._json_unescaped(text[start:end]) if in_json and not quote else text[start:end]
             replacement = self._stable_token(entity_type, value, pii_tokens)
             pii_tokens[replacement] = value
-            new_text = new_text[:start] + replacement + new_text[end:]
+            new_text = new_text[:start] + (f'"{replacement}"' if quote else replacement) + new_text[end:]
             masked_entity_count[entity_type] = masked_entity_count.get(entity_type, 0) + 1
         return new_text
 
@@ -986,6 +1056,13 @@ class _OPTIONAL_PresidioPIIMasking(CustomGuardrail):
             presidio_config: Final = self.get_presidio_settings_from_request_data(data)
             messages: Final = data.get("messages", None)
             if messages is None:
+                if self.output_parse_pii:
+                    # Responses-API input and embeddings are not masked here, so they must not pass unmasked.
+                    raise GuardrailRaisedException(
+                        guardrail_name=self.guardrail_name,
+                        message="This guardrail masks chat messages only; the request has none to mask",
+                        should_wrap_with_default_message=False,
+                    )
                 return data
             tasks: Final = []
             task_mappings: list[tuple[int, int | None]] = []  # Track (message_index, content_index) for each task
@@ -1006,6 +1083,13 @@ class _OPTIONAL_PresidioPIIMasking(CustomGuardrail):
                     for content_idx, c in enumerate(content):
                         text_str = c.get("text", None)
                         if text_str is None:
+                            if self.output_parse_pii:
+                                # Images, files and audio cannot be masked, so they would reach the provider as sent.
+                                raise GuardrailRaisedException(
+                                    guardrail_name=self.guardrail_name,
+                                    message="This guardrail cannot mask non-text message parts",
+                                    should_wrap_with_default_message=False,
+                                )
                             continue
                         tasks.append(
                             self.check_pii(
@@ -1242,6 +1326,17 @@ class _OPTIONAL_PresidioPIIMasking(CustomGuardrail):
         return cls._unmask_pii_text(args, escaped)
 
     @staticmethod
+    def _looks_like_json(text: str) -> bool:
+        """Return True for a JSON object or array reply, the shape structured output takes."""
+        stripped: Final = text.strip()
+        if not stripped or stripped[0] not in "{[":
+            return False
+        try:
+            return isinstance(json.loads(stripped), (dict, list))
+        except ValueError:
+            return False
+
+    @staticmethod
     def _is_anthropic_message_response(
         response: ModelResponse | EmbeddingResponse | ImageResponse | dict[str, object],
     ) -> bool:
@@ -1305,6 +1400,17 @@ class _OPTIONAL_PresidioPIIMasking(CustomGuardrail):
         if not pii_tokens and mode == "unmask":
             verbose_proxy_logger.debug("No pii_tokens found in request_data['metadata'] — nothing to unmask")
         presidio_config: Final = self.get_presidio_settings_from_request_data(request_data or {})
+        response_format: Final = (request_data or {}).get("response_format")
+        wants_json: Final = isinstance(response_format, dict) and response_format.get("type") in (
+            "json_object",
+            "json_schema",
+        )
+
+        def _unmask_content(value: str) -> str:
+            # A structured reply is JSON, so restored values need escaping or a quote in a name breaks it.
+            if wants_json or self._looks_like_json(value):
+                return self._unmask_pii_json(value, pii_tokens)
+            return self._unmask_pii_text(value, pii_tokens)
 
         for choice in response.choices:
             message = getattr(choice, "message", None)
@@ -1315,7 +1421,7 @@ class _OPTIONAL_PresidioPIIMasking(CustomGuardrail):
             content = getattr(message, "content", None)
             if isinstance(content, str):
                 if mode == "unmask":
-                    message.content = self._unmask_pii_text(content, pii_tokens)
+                    message.content = _unmask_content(content)
                 elif mode == "mask":
                     message.content = await self.check_pii(
                         text=content,
@@ -1331,7 +1437,7 @@ class _OPTIONAL_PresidioPIIMasking(CustomGuardrail):
                     if text_value is None:
                         continue
                     if mode == "unmask":
-                        item["text"] = self._unmask_pii_text(text_value, pii_tokens)
+                        item["text"] = _unmask_content(text_value)
                     elif mode == "mask":
                         item["text"] = await self.check_pii(
                             text=text_value,
