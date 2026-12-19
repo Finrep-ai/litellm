@@ -13,6 +13,7 @@ import hashlib
 import hmac
 import json
 import os
+import re
 import secrets
 import threading
 from collections.abc import AsyncGenerator, Sequence
@@ -155,6 +156,24 @@ def _json_safe_pieces(
             pieces.append((i, j, True))
             i = j
     return pieces
+
+
+# A token the model rewrote: brackets dropped, HTML- or markdown-escaped, or case changed.
+_TOKEN_VARIANT_RE: Final = re.compile(
+    r"(?:&lt;|\\?<)?\b([A-Za-z][A-Za-z_]*?)_([0-9A-Fa-f]{6,})\b(?:&gt;|\\?>)?"
+)
+
+
+def _unmask_token_variants(text: str, pii_tokens: dict[str, str]) -> str:
+    """Restore rewritten forms of this request's tokens; anything else is left as written."""
+    if not pii_tokens or "_" not in text:
+        return text
+    canonical: Final = {t.upper(): v for t, v in pii_tokens.items()}
+
+    def restore(m: re.Match[str]) -> str:
+        return canonical.get(f"<{m.group(1)}_{m.group(2)}>".upper(), m.group(0))
+
+    return _TOKEN_VARIANT_RE.sub(restore, text)
 
 
 class _OPTIONAL_PresidioPIIMasking(CustomGuardrail):
@@ -1307,6 +1326,7 @@ class _OPTIONAL_PresidioPIIMasking(CustomGuardrail):
         for token, original_text in pii_tokens.items():
             if token in text:
                 text = text.replace(token, original_text)
+        text = _unmask_token_variants(text, pii_tokens)
         # FALLBACK: a token cut off by max_tokens at the very end of the text. Tokens of one type share
         # their "<TYPE_" prefix, so restore only when the cut-off tail matches exactly one token.
         for i in range(max(0, len(text) - 64), len(text)):

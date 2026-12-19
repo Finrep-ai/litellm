@@ -3665,3 +3665,79 @@ def test_span_ending_inside_an_escape_takes_the_whole_escape():
     start = text.index("Priya")
     end = text.index('\\"') + 1
     assert _json_safe_pieces(text, _json_string_layout(text), start, end) == [(start, end + 1, False)]
+
+
+@pytest.mark.asyncio
+async def test_streamed_chat_restores_tokens_split_across_chunks(mock_user_api_key):
+    """Pre-tool narration and tool arguments become user-visible labels, so split tokens must be restored."""
+    from litellm.types.utils import ChatCompletionDeltaToolCall, Delta, Function, StreamingChoices
+
+    guardrail = _OPTIONAL_PresidioPIIMasking(mock_testing=True, output_parse_pii=True)
+    pii_tokens = {"<PERSON_3fa2c1>": "Priya Nair"}
+
+    def chunk(delta: Delta, finish=None) -> ModelResponseStream:
+        return ModelResponseStream(
+            id="c1",
+            choices=[StreamingChoices(index=0, delta=delta, finish_reason=finish)],
+            created=1,
+            model="gpt-4",
+            object="chat.completion.chunk",
+        )
+
+    def args(text: str, first: bool) -> Delta:
+        call = ChatCompletionDeltaToolCall(
+            index=0,
+            id="call_1" if first else None,
+            type="function" if first else None,
+            function=Function(name="search" if first else None, arguments=text),
+        )
+        return Delta(tool_calls=[call])
+
+    async def upstream():
+        yield chunk(Delta(role="assistant", content="Checking <PERS"))
+        yield chunk(Delta(content="ON_3fa2c1>'s engagement."))
+        yield chunk(args('{"q": "<PERSON_', True))
+        yield chunk(args('3fa2c1> letters"}', False))
+        yield chunk(Delta(), finish="tool_calls")
+
+    out = [
+        c
+        async for c in guardrail.async_post_call_streaming_iterator_hook(
+            user_api_key_dict=mock_user_api_key,
+            response=upstream(),
+            request_data={"messages": [{"role": "user", "content": "q"}], "metadata": {"pii_tokens": pii_tokens}},
+        )
+    ]
+    text = "".join(c.choices[0].delta.content or "" for c in out if c.choices)
+    tool_args = "".join(
+        tc.function.arguments or ""
+        for c in out
+        if c.choices
+        for tc in (c.choices[0].delta.tool_calls or [])
+    )
+    assert text == "Checking Priya Nair's engagement."
+    assert json.loads(tool_args) == {"q": "Priya Nair letters"}
+
+
+@pytest.mark.parametrize(
+    "written",
+    [
+        "PERSON_3fa2c1",
+        "&lt;PERSON_3fa2c1&gt;",
+        "\\<PERSON_3fa2c1\\>",
+        "<person_3FA2C1>",
+    ],
+)
+def test_rewritten_tokens_are_restored(written):
+    """Models restyle placeholders in narration; the thinking panel must still show the real name."""
+    tokens = {"<PERSON_3fa2c1>": "Priya Nair", "<EMAIL_ADDRESS_9b01de>": "p@x.com"}
+    text = f"Reviewing {written}'s letter; mail EMAIL_ADDRESS_9b01de."
+    out = _OPTIONAL_PresidioPIIMasking._unmask_pii_text(text, tokens)
+    assert out == "Reviewing Priya Nair's letter; mail p@x.com."
+
+
+def test_unknown_token_like_text_is_left_alone():
+    """Only tokens issued for this request are restored, so look-alikes stay as written."""
+    tokens = {"<PERSON_3fa2c1>": "Priya Nair"}
+    text = "Invoice INV_20241231 and <PERSON_000000> stay."
+    assert _OPTIONAL_PresidioPIIMasking._unmask_pii_text(text, tokens) == text
