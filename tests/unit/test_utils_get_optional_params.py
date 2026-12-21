@@ -1160,12 +1160,13 @@ def test_anthropic_thinking_param(model, expected_thinking):
 
 @pytest.mark.parametrize("provider", ["openai", "azure"])
 @pytest.mark.parametrize("model", ["gpt-6-astra", "gpt-6-sol", "gpt-6-luna", "gpt-6.1-sol"])
-def test_gpt6_maps_output_limit_without_dropping_reasoning_effort(provider: str, model: str) -> None:
+@pytest.mark.parametrize("effort", ["low", "high"])
+def test_gpt6_maps_output_limit_without_dropping_reasoning_effort(provider: str, model: str, effort: str) -> None:
     params: Final = get_optional_params(
-        model=model, custom_llm_provider=provider, max_tokens=123, reasoning_effort="high", drop_params=True
+        model=model, custom_llm_provider=provider, max_tokens=123, reasoning_effort=effort, drop_params=True
     )
 
-    assert params == {"max_completion_tokens": 123, "reasoning_effort": "high", "stream": False, "extra_body": {}}
+    assert params == {"max_completion_tokens": 123, "reasoning_effort": effort, "stream": False, "extra_body": {}}
 
 
 def test_bedrock_invoke_anthropic_max_tokens():
