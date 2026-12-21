@@ -1035,6 +1035,20 @@ def test_serialize_streaming_chunk_sends_a_null_finish_reason_on_an_in_progress_
     }
 
 
+@pytest.mark.parametrize("content", [None, "", "answer"])
+@pytest.mark.parametrize("finish_reason", [None, "tool_calls", "stop"])
+def test_serialize_streaming_chunk_preserves_opaque_reasoning_items(
+    content: str | None, finish_reason: str | None
+) -> None:
+    items: Final = [{"id": "rs_1", "type": "reasoning", "summary": [], "encrypted_content": "opaque"}]
+    chunk: Final = _stream_chunk(Delta(content=content, reasoning_items=items), finish_reason=finish_reason)
+
+    choice: Final = json.loads(_serialize_streaming_chunk(chunk))["choices"][0]
+
+    assert choice["delta"]["reasoning_items"] == items
+    assert choice["finish_reason"] == finish_reason
+
+
 @pytest.mark.parametrize(
     "usage",
     [
