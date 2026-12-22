@@ -4876,6 +4876,21 @@ def add_guardrails_from_auth_metadata(
     )
 
 
+def _reject_unknown_request_guardrails(requested: object) -> None:
+    """Raise 400 when the request body names a guardrail this proxy has not loaded."""
+    from litellm.proxy.guardrails import guardrail_helpers
+
+    bucket: Final[Mapping[str, object]] = {"guardrails": requested}
+    if requested and not isinstance(requested, list):
+        raise HTTPException(status_code=400, detail={"error": "guardrails must be a list"})
+    # Enforced whatever general_settings.reject_unregistered_guardrails says: a caller that asks
+    # for masking must not get an unmasked call because the name is missing here.
+    listed: Final = guardrail_helpers._listed_guardrail_names(bucket)  # pyright: ignore[reportPrivateUsage]  # reuses its name parsing
+    unknown: Final = listed - guardrail_helpers.loaded_guardrail_names()
+    if unknown:
+        raise HTTPException(status_code=400, detail={"error": f"Unknown guardrails requested: {sorted(unknown)}"})
+
+
 async def move_guardrails_to_metadata(
     data: dict,
     _metadata_variable_name: str,
@@ -4933,6 +4948,9 @@ async def move_guardrails_to_metadata(
     #########################################################################################
     if "guardrails" in data:
         request_body_guardrails: Final = data.pop("guardrails")
+        _reject_unknown_request_guardrails(
+            request_body_guardrails  # pyright: ignore[reportUnknownArgumentType]  # request data retains a legacy dynamic shape
+        )
         if "guardrails" in data[_metadata_variable_name] and isinstance(
             data[_metadata_variable_name]["guardrails"], list
         ):

@@ -13569,3 +13569,24 @@ async def test_add_litellm_data_to_request_keeps_a_team_credential_holding_a_ser
     )
 
     assert updated["api_key"] == _SERVICE_KEY_TEXT
+
+
+def test_request_naming_unloaded_guardrail_is_rejected(monkeypatch):
+    """A request asking for a missing masking guardrail must fail rather than go out unmasked."""
+    from fastapi import HTTPException
+
+    from litellm.proxy import litellm_pre_call_utils as pre_call
+    from litellm.proxy.guardrails import guardrail_helpers
+
+    monkeypatch.setattr(guardrail_helpers, "loaded_guardrail_names", lambda: frozenset({"client-pii"}))
+    pre_call._reject_unknown_request_guardrails(["client-pii"])
+    pre_call._reject_unknown_request_guardrails([{"client-pii": {}}])
+    with pytest.raises(HTTPException) as err:
+        pre_call._reject_unknown_request_guardrails(["client-pii", "client-typo"])
+    assert err.value.status_code == 400
+    with pytest.raises(HTTPException):
+        pre_call._reject_unknown_request_guardrails("client-pii")
+
+    data = {"guardrails": ["client-typo"], "metadata": {}}
+    with pytest.raises(HTTPException):
+        asyncio.run(pre_call.move_guardrails_to_metadata(data, "metadata", UserAPIKeyAuth()))
