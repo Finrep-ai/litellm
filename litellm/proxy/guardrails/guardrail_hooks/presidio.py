@@ -677,6 +677,9 @@ class _OPTIONAL_PresidioPIIMasking(CustomGuardrail):
         self.apply_to_output = apply_to_output
         self.mask_tool_calls: Final = mask_tool_calls
         self._callback_role = _callback_role
+        if self.output_parse_pii and not apply_to_output and _callback_role != "restore":
+            # The unified translator passes only message text, so images, non-chat routes and legacy function_call would skip our refusals.
+            self.use_native_lifecycle_hooks = True  # pyright: ignore[reportAttributeAccessIssue]  # per-instance: only masking-with-restore needs it
 
         # When output_parse_pii or apply_to_output is enabled, the guardrail must
         # also run on post_call to unmask/mask the response.  Expand the event_hook
