@@ -4,6 +4,7 @@ Tests PII detection and masking for different message formats
 """
 
 import asyncio
+import json
 from contextlib import asynccontextmanager
 from unittest.mock import MagicMock, patch
 
@@ -2671,11 +2672,11 @@ async def test_anonymize_text_uses_correct_positions_with_parse_pii():
     assert "john@example.com" in token_values
     assert "555-867-5309" in token_values
 
-    # Tokens must be numbered in left-to-right order of appearance:
-    # PERSON (pos 11) → _1, EMAIL_ADDRESS (pos 35) → _2, PHONE_NUMBER (pos 59) → _3
-    assert pii_tokens.get("<PERSON_1>") == "John Smith"
-    assert pii_tokens.get("<EMAIL_ADDRESS_2>") == "john@example.com"
-    assert pii_tokens.get("<PHONE_NUMBER_3>") == "555-867-5309"
+    by_value = {v: k for k, v in pii_tokens.items()}
+    assert by_value["John Smith"].startswith("<PERSON_")
+    assert by_value["john@example.com"].startswith("<EMAIL_ADDRESS_")
+    assert by_value["555-867-5309"].startswith("<PHONE_NUMBER_")
+    assert result == f"My name is {by_value['John Smith']}, my email is {by_value['john@example.com']}, phone {by_value['555-867-5309']}"
 
 
 def test_unmask_sse_bytes_chunk_replaces_text_delta():
@@ -3065,11 +3066,11 @@ async def test_output_parse_pii_numbered_tokens_across_chunks():
             presidio_config=None,
             request_data=request_data,
         )
-    assert masked.count("<CREDIT_CARD_1>") == 1
-    assert masked.count("<CREDIT_CARD_2>") == 1
     pii_tokens = request_data["metadata"]["pii_tokens"]
-    assert pii_tokens["<CREDIT_CARD_1>"] == CHUNK_MARKER_ONE
-    assert pii_tokens["<CREDIT_CARD_2>"] == CHUNK_MARKER_TWO
+    by_value = {v: k for k, v in pii_tokens.items()}
+    assert set(by_value) == {CHUNK_MARKER_ONE, CHUNK_MARKER_TWO}
+    assert masked.count(by_value[CHUNK_MARKER_ONE]) == 1
+    assert masked.count(by_value[CHUNK_MARKER_TWO]) == 1
 
 
 @pytest.mark.asyncio
@@ -3380,3 +3381,363 @@ async def test_chunk_fanout_bound_is_shared_across_concurrent_calls():
         )
     assert state["peak"] >= 2
     assert state["peak"] <= PRESIDIO_ANALYZE_CHUNK_CONCURRENCY
+
+
+def _stub_analyzer(guardrail, names: dict[str, str]):
+    """Patch analyze_text to find fixed names, so masking can be checked without a Presidio server."""
+    import re
+
+    async def fake_analyze(text, presidio_config, request_data):
+        return [
+            {"start": m.start(), "end": m.end(), "entity_type": kind, "score": 0.9}
+            for name, kind in names.items()
+            for m in re.finditer(re.escape(name), text)
+        ]
+
+    return patch.object(guardrail, "analyze_text", side_effect=fake_analyze)
+
+
+@pytest.mark.asyncio
+async def test_pre_call_gives_one_token_per_value_across_messages_and_masks_tool_arguments():
+    """An agent history must show each name as one token everywhere, including earlier tool-call arguments."""
+    guardrail = _OPTIONAL_PresidioPIIMasking(
+        presidio_analyzer_api_base="http://test-analyzer/",
+        presidio_anonymizer_api_base="http://test-anonymizer/",
+        output_parse_pii=True,
+        pii_entities_config={"PERSON": "MASK", "ORGANIZATION": "MASK"},
+        guardrail_name="client-pii",
+        event_hook="pre_call",
+        default_on=True,
+    )
+    data = {
+        "messages": [
+            {"role": "user", "content": "Raman Steel is audited by Kapoor LLP. Ask Priya Nair."},
+            {
+                "role": "assistant",
+                "content": None,
+                "tool_calls": [
+                    {"id": "t1", "type": "function", "function": {"name": "search", "arguments": '{"q": "Raman Steel revenue"}'}}
+                ],
+            },
+            {"role": "tool", "tool_call_id": "t1", "content": "Priya Nair signed for Kapoor LLP; Raman Steel revenue 12 cr."},
+            {"role": "user", "content": [{"type": "text", "text": "Copy Priya Nair on the reply."}]},
+        ],
+        "metadata": {},
+    }
+    names = {"Raman Steel": "ORGANIZATION", "Kapoor LLP": "ORGANIZATION", "Priya Nair": "PERSON"}
+    with _stub_analyzer(guardrail, names):
+        out = await guardrail.async_pre_call_hook(user_api_key_dict=None, cache=None, data=data, call_type="completion")
+
+    import json
+
+    sent = json.dumps(out["messages"])
+    assert not any(name in sent for name in names)
+    pii_tokens = out["metadata"]["pii_tokens"]
+    assert sorted(pii_tokens.values()) == sorted(names)
+    raman = next(t for t, v in pii_tokens.items() if v == "Raman Steel")
+    assert raman in out["messages"][0]["content"] and raman in out["messages"][2]["content"]
+    assert out["messages"][1]["tool_calls"][0]["function"]["arguments"] == '{"q": "%s revenue"}' % raman
+    priya = next(t for t, v in pii_tokens.items() if v == "Priya Nair")
+    assert out["messages"][3]["content"][0]["text"] == f"Copy {priya} on the reply."
+
+
+@pytest.mark.asyncio
+async def test_stable_tokens_do_not_collide_between_values():
+    """Two values whose short hashes clash must still get distinct tokens, so unmasking restores the right one."""
+    pii_tokens = {}
+    first = _OPTIONAL_PresidioPIIMasking._stable_token("PERSON", "A", pii_tokens)
+    pii_tokens[first] = "someone else"
+    second = _OPTIONAL_PresidioPIIMasking._stable_token("PERSON", "A", pii_tokens)
+    assert second != first and second.startswith("<PERSON_")
+
+
+def test_partly_overlapping_spans_are_masked_as_one():
+    """Dropping the second of two overlapping spans used to leave its tail unmasked."""
+    guard = _OPTIONAL_PresidioPIIMasking(mock_testing=True)
+    text = "Priya Nair Holdings paid"
+    results = [
+        {"start": 0, "end": 10, "entity_type": "PERSON"},
+        {"start": 6, "end": 19, "entity_type": "ORGANIZATION"},
+    ]
+    out = guard._finalize_presidio_anonymize_numbered_tokens(text, results, {}, {})
+    assert "Holdings" not in out and "Nair" not in out
+    assert out.endswith(" paid")
+
+
+def test_truncated_token_restores_only_an_unambiguous_match():
+    """Every person token starts with <PERSON_, so a bare prefix must not pick an arbitrary person."""
+    tokens = {"<PERSON_aaaaaa>": "Asha Rao", "<PERSON_bbbbbb>": "Vikram Shah"}
+    unmask = _OPTIONAL_PresidioPIIMasking._unmask_pii_text
+    assert unmask("Signed by <PERSON_", tokens) == "Signed by <PERSON_"
+    assert unmask("Signed by <PERSON_bb", tokens) == "Signed by Vikram Shah"
+
+
+def test_tool_arguments_stay_valid_json_after_unmasking():
+    """A real value with quotes was pasted raw into argument JSON and broke the tool call."""
+    tokens = {"<ORGANIZATION_abcdef>": 'Kapoor "KLP" LLP'}
+    args = json.dumps({"client": "<ORGANIZATION_abcdef>"})
+    out = _OPTIONAL_PresidioPIIMasking._unmask_pii_json(args, tokens)
+    assert json.loads(out) == {"client": 'Kapoor "KLP" LLP'}
+
+
+@pytest.mark.asyncio
+async def test_escaped_value_in_tool_arguments_matches_prose_and_round_trips():
+    """A multi-line address inside argument JSON got its own token and came back with a literal backslash-n."""
+    guardrail = _OPTIONAL_PresidioPIIMasking(
+        presidio_analyzer_api_base="http://test-analyzer/",
+        presidio_anonymizer_api_base="http://test-anonymizer/",
+        output_parse_pii=True,
+        guardrail_name="client-pii",
+        event_hook="pre_call",
+        default_on=True,
+    )
+    address = '12 "Old" Road\nPune'
+    args = json.dumps({"to": address})
+    call = {"id": "t1", "type": "function", "function": {"name": "send", "arguments": args}}
+    data = {
+        "messages": [
+            {"role": "user", "content": f"Post it to {address}"},
+            {"role": "assistant", "content": None, "tool_calls": [call]},
+        ],
+        "metadata": {},
+    }
+    with _stub_analyzer(guardrail, {address: "LOCATION", json.dumps(address)[1:-1]: "LOCATION"}):
+        out = await guardrail.async_pre_call_hook(user_api_key_dict=None, cache=None, data=data, call_type="completion")
+
+    pii_tokens = out["metadata"]["pii_tokens"]
+    assert list(pii_tokens.values()) == [address]
+    masked_args = out["messages"][1]["tool_calls"][0]["function"]["arguments"]
+    assert json.loads(_OPTIONAL_PresidioPIIMasking._unmask_pii_json(masked_args, pii_tokens)) == {"to": address}
+
+
+@pytest.mark.asyncio
+async def test_analyze_calls_share_the_session_without_queueing():
+    """The session lock was held for the whole request, so a long agent history was analysed one message at a time."""
+    guardrail = _OPTIONAL_PresidioPIIMasking(mock_testing=True)
+    inside = 0
+    peak = 0
+
+    async def use_session():
+        nonlocal inside, peak
+        async with guardrail._get_session_iterator():
+            inside += 1
+            peak = max(peak, inside)
+            await asyncio.sleep(0.01)
+            inside -= 1
+
+    await asyncio.gather(*(use_session() for _ in range(3)))
+    await guardrail._close_http_session()
+    assert peak == 3
+
+
+def _restoring_guardrail():
+    return _OPTIONAL_PresidioPIIMasking(
+        presidio_analyzer_api_base="http://test-analyzer/",
+        presidio_anonymizer_api_base="http://test-anonymizer/",
+        output_parse_pii=True,
+        guardrail_name="client-pii",
+        event_hook="pre_call",
+        default_on=True,
+    )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "data",
+    [
+        {"model": "m", "input": "Summarise Raman Steel's audit"},
+        {"model": "m", "input": ["Raman Steel"], "encoding_format": "float"},
+    ],
+)
+async def test_guarded_request_without_messages_is_refused(data):
+    """Responses-API and embeddings requests carry no messages, so they used to pass unmasked."""
+    with pytest.raises(GuardrailRaisedException, match="none to mask"):
+        await _restoring_guardrail().async_pre_call_hook(
+            user_api_key_dict=None, cache=None, data=data, call_type="completion"
+        )
+
+
+@pytest.mark.asyncio
+async def test_guarded_request_with_an_image_part_is_refused():
+    """An image or file part cannot be masked, so it would reach the provider as sent."""
+    guardrail = _restoring_guardrail()
+    data = {
+        "messages": [
+            {
+                "role": "user",
+                "content": [
+                    {"type": "text", "text": "Raman Steel's invoice"},
+                    {"type": "image_url", "image_url": {"url": "data:image/png;base64,AAAA"}},
+                ],
+            }
+        ],
+        "metadata": {},
+    }
+    with _stub_analyzer(guardrail, {"Raman Steel": "ORGANIZATION"}), pytest.raises(GuardrailRaisedException, match="non-text"):
+        await guardrail.async_pre_call_hook(user_api_key_dict=None, cache=None, data=data, call_type="completion")
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("response_format", [{"type": "json_schema", "json_schema": {"name": "x"}}, None])
+async def test_structured_reply_restores_values_as_valid_json(response_format):
+    """A name with a quote or backslash was pasted raw into a JSON reply and broke structured output."""
+    from litellm.types.utils import Choices, Message, ModelResponse
+
+    guardrail = _restoring_guardrail()
+    name = 'Kapoor "KLP" \\ Sons'
+    token = "<ORGANIZATION_abcdef>"
+    request_data = {"metadata": {"pii_tokens": {token: name}}, "response_format": response_format}
+    response = ModelResponse(choices=[Choices(message=Message(content=json.dumps({"auditor": token})))])
+    await guardrail._process_response_for_pii(response=response, request_data=request_data, mode="unmask")
+    assert json.loads(response.choices[0].message.content) == {"auditor": name}
+
+
+@pytest.mark.asyncio
+async def test_plain_text_reply_restores_values_unescaped():
+    """Prose replies must show the real name as written, without JSON escapes."""
+    from litellm.types.utils import Choices, Message, ModelResponse
+
+    name = 'Kapoor "KLP" Sons'
+    request_data = {"metadata": {"pii_tokens": {"<ORGANIZATION_abcdef>": name}}}
+    response = ModelResponse(choices=[Choices(message=Message(content="Audited by <ORGANIZATION_abcdef>."))])
+    await _restoring_guardrail()._process_response_for_pii(response=response, request_data=request_data, mode="unmask")
+    assert response.choices[0].message.content == f"Audited by {name}."
+
+
+@pytest.mark.asyncio
+async def test_stuck_analyzer_blocks_the_call():
+    """aiohttp's five-minute default held a request that long; the session timeout must apply and fail closed."""
+    from litellm.proxy.guardrails.guardrail_hooks import presidio as presidio_mod
+
+    guardrail = _restoring_guardrail()
+    async with guardrail._get_session_iterator() as session:
+        assert session.timeout.total == presidio_mod._ANALYZE_TIMEOUT.total <= 60
+
+    class _Hung:
+        def post(self, *args, **kwargs):
+            raise asyncio.TimeoutError
+
+    @asynccontextmanager
+    async def hung_session():
+        yield _Hung()
+
+    with patch.object(guardrail, "_get_session_iterator", hung_session), pytest.raises(Exception, match="TimeoutError"):
+        await guardrail.check_pii(
+            text="Raman Steel", output_parse_pii=True, presidio_config=None, request_data={"metadata": {}}
+        )
+    await guardrail._close_http_session()
+
+
+@pytest.mark.asyncio
+async def test_span_across_json_strings_keeps_tool_arguments_valid():
+    """A detected span that crosses a closing quote used to replace JSON structure and break the arguments."""
+    guardrail = _restoring_guardrail()
+    args = json.dumps({"payee": 'Priya "P" Nair', "bank": "HDFC Bank", "acct": 50100123456789})
+    start = args.index("Nair")
+    end = args.index("HDFC") + len("HDFC")
+    acct = args.index("50100123456789")
+
+    async def fake_analyze(text, presidio_config, request_data):
+        return [
+            {"start": start, "end": end, "entity_type": "PERSON", "score": 0.9},
+            {"start": acct, "end": acct + 14, "entity_type": "BANK_ACCOUNT", "score": 0.9},
+        ]
+
+    call = {"id": "t1", "type": "function", "function": {"name": "pay", "arguments": args}}
+    data = {"messages": [{"role": "assistant", "content": None, "tool_calls": [call]}], "metadata": {}}
+    with patch.object(guardrail, "analyze_text", side_effect=fake_analyze):
+        out = await guardrail.async_pre_call_hook(user_api_key_dict=None, cache=None, data=data, call_type="completion")
+
+    masked = out["messages"][0]["tool_calls"][0]["function"]["arguments"]
+    assert len(json.loads(masked)) == 3
+    assert "Nair" not in masked and "HDFC" not in masked and "50100123456789" not in masked
+    pii_tokens = out["metadata"]["pii_tokens"]
+    assert sorted(pii_tokens.values()) == ["50100123456789", "HDFC", "Nair", "bank"]
+    restored = json.loads(_OPTIONAL_PresidioPIIMasking._unmask_pii_json(masked, pii_tokens))
+    assert restored == {"payee": 'Priya "P" Nair', "bank": "HDFC Bank", "acct": "50100123456789"}
+
+
+def test_span_ending_inside_an_escape_takes_the_whole_escape():
+    """Cutting \\" in half would leave a bare quote that closes the string early."""
+    from litellm.proxy.guardrails.guardrail_hooks.presidio import _json_safe_pieces, _json_string_layout
+
+    text = json.dumps({"payee": 'Priya "P" Nair'})
+    start = text.index("Priya")
+    end = text.index('\\"') + 1
+    assert _json_safe_pieces(text, _json_string_layout(text), start, end) == [(start, end + 1, False)]
+
+
+@pytest.mark.asyncio
+async def test_streamed_chat_restores_tokens_split_across_chunks(mock_user_api_key):
+    """Pre-tool narration and tool arguments become user-visible labels, so split tokens must be restored."""
+    from litellm.types.utils import ChatCompletionDeltaToolCall, Delta, Function, StreamingChoices
+
+    guardrail = _OPTIONAL_PresidioPIIMasking(mock_testing=True, output_parse_pii=True)
+    pii_tokens = {"<PERSON_3fa2c1>": "Priya Nair"}
+
+    def chunk(delta: Delta, finish=None) -> ModelResponseStream:
+        return ModelResponseStream(
+            id="c1",
+            choices=[StreamingChoices(index=0, delta=delta, finish_reason=finish)],
+            created=1,
+            model="gpt-4",
+            object="chat.completion.chunk",
+        )
+
+    def args(text: str, first: bool) -> Delta:
+        call = ChatCompletionDeltaToolCall(
+            index=0,
+            id="call_1" if first else None,
+            type="function" if first else None,
+            function=Function(name="search" if first else None, arguments=text),
+        )
+        return Delta(tool_calls=[call])
+
+    async def upstream():
+        yield chunk(Delta(role="assistant", content="Checking <PERS"))
+        yield chunk(Delta(content="ON_3fa2c1>'s engagement."))
+        yield chunk(args('{"q": "<PERSON_', True))
+        yield chunk(args('3fa2c1> letters"}', False))
+        yield chunk(Delta(), finish="tool_calls")
+
+    out = [
+        c
+        async for c in guardrail.async_post_call_streaming_iterator_hook(
+            user_api_key_dict=mock_user_api_key,
+            response=upstream(),
+            request_data={"messages": [{"role": "user", "content": "q"}], "metadata": {"pii_tokens": pii_tokens}},
+        )
+    ]
+    text = "".join(c.choices[0].delta.content or "" for c in out if c.choices)
+    tool_args = "".join(
+        tc.function.arguments or ""
+        for c in out
+        if c.choices
+        for tc in (c.choices[0].delta.tool_calls or [])
+    )
+    assert text == "Checking Priya Nair's engagement."
+    assert json.loads(tool_args) == {"q": "Priya Nair letters"}
+
+
+@pytest.mark.parametrize(
+    "written",
+    [
+        "PERSON_3fa2c1",
+        "&lt;PERSON_3fa2c1&gt;",
+        "\\<PERSON_3fa2c1\\>",
+        "<person_3FA2C1>",
+    ],
+)
+def test_rewritten_tokens_are_restored(written):
+    """Models restyle placeholders in narration; the thinking panel must still show the real name."""
+    tokens = {"<PERSON_3fa2c1>": "Priya Nair", "<EMAIL_ADDRESS_9b01de>": "p@x.com"}
+    text = f"Reviewing {written}'s letter; mail EMAIL_ADDRESS_9b01de."
+    out = _OPTIONAL_PresidioPIIMasking._unmask_pii_text(text, tokens)
+    assert out == "Reviewing Priya Nair's letter; mail p@x.com."
+
+
+def test_unknown_token_like_text_is_left_alone():
+    """Only tokens issued for this request are restored, so look-alikes stay as written."""
+    tokens = {"<PERSON_3fa2c1>": "Priya Nair"}
+    text = "Invoice INV_20241231 and <PERSON_000000> stay."
+    assert _OPTIONAL_PresidioPIIMasking._unmask_pii_text(text, tokens) == text
