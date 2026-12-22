@@ -153,6 +153,7 @@ if not os.environ.get("PRESIDIO_TOKEN_SECRET"):
     verbose_proxy_logger.warning("PRESIDIO_TOKEN_SECRET is unset; PII tokens use a fallback key")
 # A stuck analyzer must block the call quickly, not hold it for aiohttp's five-minute default.
 _ANALYZE_TIMEOUT: Final = aiohttp.ClientTimeout(total=float(os.environ.get("PRESIDIO_ANALYZE_TIMEOUT_SECONDS") or 60))
+_CHAT_COMPLETION_CALL_TYPES: Final = frozenset({"completion", "acompletion"})
 # A token the model rewrote: brackets dropped, HTML- or markdown-escaped, or case changed.
 _TOKEN_VARIANT_RE: Final = re.compile(r"(?:&lt;|\\?<)?\b([A-Za-z][A-Za-z_]*?)_([0-9A-Fa-f]{6,})\b(?:&gt;|\\?>)?")
 
@@ -1592,6 +1593,13 @@ class _OPTIONAL_PresidioPIIMasking(CustomGuardrail):
             content_safety: Final = data.get("content_safety", None)
             verbose_proxy_logger.debug("content_safety: %s", content_safety)
             presidio_config: Final = self.get_presidio_settings_from_request_data(data)
+            if self.output_parse_pii and call_type not in _CHAT_COMPLETION_CALL_TYPES:
+                # Other routes carry text outside `messages` (e.g. Anthropic's top-level system), which is never masked.
+                raise GuardrailRaisedException(
+                    guardrail_name=self.guardrail_name,
+                    message="This guardrail masks Chat Completions requests only",
+                    should_wrap_with_default_message=False,
+                )
             messages: Final = data.get("messages", None)
             if messages is None:
                 if self.output_parse_pii:

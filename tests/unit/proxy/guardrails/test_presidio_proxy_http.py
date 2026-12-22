@@ -258,3 +258,24 @@ async def test_tool_call_arguments_in_history_are_masked(tmp_path, monkeypatch) 
 
     assert reply.status_code == 200, reply.text
     assert provider.bodies and not provider.saw_the_name()
+
+
+@pytest.mark.parametrize(
+    "system",
+    [f"You are helping {_NAME}.", [{"type": "text", "text": f"You are helping {_NAME}."}]],
+    ids=["system-string", "system-blocks"],
+)
+async def test_an_anthropic_messages_request_is_refused_before_the_provider(tmp_path, monkeypatch, system) -> None:
+    """The guardrail masks Chat Completions only, so /v1/messages must not pass with its system prompt unmasked."""
+    body: Final = {
+        "model": "fake-chat",
+        "max_tokens": 16,
+        "system": system,
+        "messages": [{"role": "user", "content": "Hello"}],
+        "guardrails": ["client-pii"],
+    }
+    async with _proxy(tmp_path, monkeypatch) as (client, provider):
+        reply = await client.post("/v1/messages", json=body)
+
+    assert reply.status_code == 400, reply.text
+    assert provider.bodies == []
