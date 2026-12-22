@@ -10,8 +10,12 @@
 
 import asyncio
 import copy
+import hashlib
+import hmac
 import json
+import os
 import re
+import secrets
 import sys
 import threading
 from bisect import bisect_left, bisect_right
@@ -28,6 +32,7 @@ from collections.abc import (
 from contextlib import asynccontextmanager
 from dataclasses import dataclass, replace
 from datetime import datetime
+from functools import reduce
 from itertools import accumulate, chain, count, groupby, pairwise
 from types import MappingProxyType
 from typing import TYPE_CHECKING, Final, Literal, Optional, Protocol, TypeAlias, cast
@@ -139,6 +144,55 @@ def _write_attribute(target: object, name: str, value: object) -> None:
 
 
 _LoopSemaphores = dict[asyncio.AbstractEventLoop, asyncio.Semaphore]
+
+# Shared across workers and restarts so a value keeps its token between agent steps.
+_TOKEN_KEY: Final = (
+    os.environ.get("PRESIDIO_TOKEN_SECRET") or os.environ.get("LITELLM_MASTER_KEY") or secrets.token_hex(32)
+).encode()
+if not os.environ.get("PRESIDIO_TOKEN_SECRET"):
+    verbose_proxy_logger.warning("PRESIDIO_TOKEN_SECRET is unset; PII tokens use a fallback key")
+# A stuck analyzer must block the call quickly, not hold it for aiohttp's five-minute default.
+_ANALYZE_TIMEOUT: Final = aiohttp.ClientTimeout(total=float(os.environ.get("PRESIDIO_ANALYZE_TIMEOUT_SECONDS") or 60))
+_CHAT_COMPLETION_CALL_TYPES: Final = frozenset({"completion", "acompletion"})
+# A token the model rewrote: brackets dropped, HTML- or markdown-escaped, or case changed.
+_TOKEN_VARIANT_RE: Final = re.compile(r"(?:&lt;|\\?<)?\b([A-Za-z][A-Za-z_]*?)_([0-9A-Fa-f]{6,})\b(?:&gt;|\\?>)?")
+
+
+def _unmask_token_variants(text: str, pii_tokens: Mapping[str, str]) -> str:
+    """Restore rewritten forms of this request's tokens; anything else is left as written."""
+    if not pii_tokens or "_" not in text:
+        return text
+    canonical: Final = {token.upper(): value for token, value in pii_tokens.items()}
+
+    def restore(match: re.Match[str]) -> str:
+        return canonical.get(f"<{match.group(1)}_{match.group(2)}>".upper(), match.group(0))
+
+    return _TOKEN_VARIANT_RE.sub(restore, text)
+
+
+def _items_of(value: object) -> Sequence[object]:
+    return cast("Sequence[object]", value) if isinstance(value, list) else ()  # cast-ok: items are read as object
+
+
+def _dict_of(value: object) -> dict[object, object] | None:  # mutable-ok: masked arguments are written into it
+    return cast("dict[object, object]", value) if isinstance(value, dict) else None  # cast-ok: keys read as object
+
+
+def _has_non_text_part(message: object) -> bool:
+    parts: Final = map(_dict_of, _items_of(stream_item_field(message, "content")))
+    return any(part is not None and part.get("text") is None for part in parts)
+
+
+def _argument_holders(message: object) -> Iterator[dict[object, object]]:  # mutable-ok: written in place
+    """The function objects of a message's tool calls and legacy function call that carry arguments."""
+    calls: Final = _items_of(stream_item_field(message, "tool_calls"))
+    functions: Final = (
+        *(stream_item_field(call, "function") for call in calls),
+        stream_item_field(message, "function_call"),
+    )
+    for function in map(_dict_of, functions):
+        if function is not None and isinstance(function.get("arguments"), str) and function["arguments"]:
+            yield function
 
 
 def _json_escaped_len(text: str) -> int:
@@ -624,6 +678,9 @@ class _OPTIONAL_PresidioPIIMasking(CustomGuardrail):
         self.apply_to_output = apply_to_output
         self.mask_tool_calls: Final = mask_tool_calls
         self._callback_role = _callback_role
+        if self.output_parse_pii and not apply_to_output and _callback_role != "restore":
+            # The unified translator passes only message text, so images, non-chat routes and legacy function_call would skip our refusals.
+            self.use_native_lifecycle_hooks = True  # pyright: ignore[reportAttributeAccessIssue]  # per-instance: only masking-with-restore needs it
 
         # When output_parse_pii or apply_to_output is enabled, the guardrail must
         # also run on post_call to unmask/mask the response.  Expand the event_hook
@@ -726,16 +783,19 @@ class _OPTIONAL_PresidioPIIMasking(CustomGuardrail):
         # Check if we are in the stored main thread
         if threading.get_ident() == self._main_thread_id:
             # Main thread -> use shared session
+            # Hold the lock only to create the session: holding it across the request ran every
+            # analyze call in the worker one at a time.
             async with self._session_lock:
                 if self._http_session is None or self._http_session.closed:
-                    self._http_session = aiohttp.ClientSession()
-                yield self._http_session
+                    self._http_session = aiohttp.ClientSession(timeout=_ANALYZE_TIMEOUT)
+                session: Final = self._http_session
+            yield session
         else:
             # Background thread/loop -> use loop-bound session cache
             # This avoids "attached to a different loop" or "no running event loop" errors
             # when accessing the shared session created in the main loop
             if current_loop not in self._loop_sessions or self._loop_sessions[current_loop].closed:
-                self._loop_sessions[current_loop] = aiohttp.ClientSession()
+                self._loop_sessions[current_loop] = aiohttp.ClientSession(timeout=_ANALYZE_TIMEOUT)
             yield self._loop_sessions[current_loop]
 
     async def _close_http_session(self) -> None:
@@ -871,7 +931,7 @@ class _OPTIONAL_PresidioPIIMasking(CustomGuardrail):
                     timeout=(
                         aiohttp.ClientTimeout(total=self.timeout)
                         if isinstance(self.timeout, (int, float))
-                        else aiohttp.client.DEFAULT_TIMEOUT
+                        else _ANALYZE_TIMEOUT
                     ),
                 ) as response:
                     # Validate HTTP status
@@ -978,9 +1038,7 @@ class _OPTIONAL_PresidioPIIMasking(CustomGuardrail):
         # The semaphore is shared per event loop across every chunked call on
         # this instance, so many oversized blocks in one request (or many
         # concurrent requests) still hold at most this many analyzer calls in
-        # flight. On the proxy's main thread the shared-session lock in
-        # _get_session_iterator additionally serializes the HTTP calls; the
-        # bound matters for loop-bound sessions (background threads).
+        # flight.
         analyze_semaphore: Final = self._get_chunk_semaphore()
 
         async def _analyze_chunk_bounded(
@@ -1161,7 +1219,7 @@ class _OPTIONAL_PresidioPIIMasking(CustomGuardrail):
                 timeout=(
                     aiohttp.ClientTimeout(total=self.timeout)
                     if isinstance(self.timeout, (int, float))
-                    else aiohttp.client.DEFAULT_TIMEOUT
+                    else _ANALYZE_TIMEOUT
                 ),
             ) as response:
                 if response.status >= 400:
@@ -1201,10 +1259,8 @@ class _OPTIONAL_PresidioPIIMasking(CustomGuardrail):
         request_data: dict | None,
         masked_entity_count: dict[str, int],
     ) -> str:
-        # output_parse_pii is True — we need sequentially numbered
-        # tokens and a pii_tokens mapping for later unmasking.
-        # Use analyze_results positions (which reference the ORIGINAL
-        # text) instead of anonymizer items (which reference the output).
+        # Tokens are keyed hashes of (type, value): the same value maps to the same token in every
+        # message, worker and agent step, so the model sees one name per entity and history stays cacheable.
         new_text = text
         if request_data is None:
             verbose_proxy_logger.warning(
@@ -1220,23 +1276,24 @@ class _OPTIONAL_PresidioPIIMasking(CustomGuardrail):
         pii_tokens: Final = cast("dict[str, str]", request_data["metadata"]["pii_tokens"])  # cast-ok: this hook's map
 
         runs: Final = _resolve_overlapping_spans(_analyze_items(analyze_results))
-        # Every message and content part numbers its runs from 1 into this one map, so a
-        # token another part already holds for a different value takes a spare number.
-        # No token in the map is numbered above its size, so spares start above both.
-        spare_numbers: Final = count(max(len(pii_tokens), len(runs)) + 1)
 
-        for seq, run in reversed(tuple(enumerate(runs, start=1))):
+        for run in reversed(runs):
             original = text[run.start : run.end]
-            numbered = f"<{run.entity_type}_{seq}>"
-            replacement = (
-                numbered
-                if pii_tokens.get(numbered, original) == original
-                else f"<{run.entity_type}_{next(spare_numbers)}>"
-            )
+            replacement = self._stable_token(run.entity_type, original, pii_tokens)
             pii_tokens[replacement] = original
             new_text = new_text[: run.start] + replacement + new_text[run.end :]
             masked_entity_count[run.entity_type] = masked_entity_count.get(run.entity_type, 0) + 1
         return new_text
+
+    @staticmethod
+    def _stable_token(entity_type: str, value: str, pii_tokens: Mapping[str, str]) -> str:
+        """Return the token for a value, lengthening the hash only if it collides with another value."""
+        digest: Final = hmac.new(_TOKEN_KEY, f"{entity_type}\x00{value}".encode(), hashlib.sha256).hexdigest()
+        for length in (6, 10, 16):
+            token = f"<{entity_type}_{digest[:length]}>"
+            if pii_tokens.get(token, value) == value:
+                return token
+        return f"<{entity_type}_{digest}>"
 
     async def anonymize_text(
         self,
@@ -1428,8 +1485,20 @@ class _OPTIONAL_PresidioPIIMasking(CustomGuardrail):
         messages: Final = request_data.get("messages", None)
         if not isinstance(messages, list):
             return
+        if output_parse_pii and any(map(_has_non_text_part, _items_of(request_data.get("messages")))):
+            # Images, files and audio cannot be masked, so they would reach the provider as sent.
+            raise GuardrailRaisedException(
+                guardrail_name=self.guardrail_name,
+                message="This guardrail cannot mask non-text message parts",
+                should_wrap_with_default_message=False,
+            )
         tasks: Final = list[Awaitable[str]]()
         task_mappings: list[MessageTextSlot] = []
+        masked_arguments: Final = self._pii_masker(output_parse_pii, presidio_config, request_data).json
+        argument_targets: Final = tuple(
+            chain.from_iterable(map(_argument_holders, _items_of(request_data.get("messages"))))
+        )
+        argument_tasks: Final = tuple(masked_arguments(str(function["arguments"])) for function in argument_targets)
 
         for msg_idx, m in enumerate(messages):
             content = m.get("content", None)
@@ -1471,7 +1540,10 @@ class _OPTIONAL_PresidioPIIMasking(CustomGuardrail):
                 )
                 task_mappings.extend((msg_idx, content_idx, "style") for content_idx, _ in styles)
 
-        responses: Final = await asyncio.gather(*tasks)
+        gathered: Final = await asyncio.gather(*tasks, *argument_tasks)
+        responses: Final = gathered[: len(tasks)]
+        for function, masked in zip(argument_targets, gathered[len(tasks) :], strict=True):
+            function["arguments"] = masked
 
         for task_idx, r in enumerate(responses):
             mapping = task_mappings[task_idx]
@@ -1521,8 +1593,22 @@ class _OPTIONAL_PresidioPIIMasking(CustomGuardrail):
             content_safety: Final = data.get("content_safety", None)
             verbose_proxy_logger.debug("content_safety: %s", content_safety)
             presidio_config: Final = self.get_presidio_settings_from_request_data(data)
+            if self.output_parse_pii and call_type not in _CHAT_COMPLETION_CALL_TYPES:
+                # Other routes carry text outside `messages` (e.g. Anthropic's top-level system), which is never masked.
+                raise GuardrailRaisedException(
+                    guardrail_name=self.guardrail_name,
+                    message="This guardrail masks Chat Completions requests only",
+                    should_wrap_with_default_message=False,
+                )
             messages: Final = data.get("messages", None)
             if messages is None:
+                if self.output_parse_pii:
+                    # Responses-API input and embeddings are not masked here, so they must not pass unmasked.
+                    raise GuardrailRaisedException(
+                        guardrail_name=self.guardrail_name,
+                        message="This guardrail masks chat messages only; the request has none to mask",
+                        should_wrap_with_default_message=False,
+                    )
                 return data
             await self._mask_message_texts(data, self.output_parse_pii, presidio_config)
 
@@ -1651,29 +1737,19 @@ class _OPTIONAL_PresidioPIIMasking(CustomGuardrail):
 
     @staticmethod
     def _unmask_pii_text(text: str, pii_tokens: dict[str, str]) -> str:
-        """
-        Replace PII tokens in *text* with their original values.
-
-        Includes a fallback for tokens that were truncated by ``max_tokens``:
-        if the *end* of ``text`` matches the *beginning* of a token and the
-        overlap is long enough, the truncated suffix is replaced with the
-        original value.  The minimum overlap length is
-        ``min(20, len(token) // 2)`` to reduce the risk of false positives
-        when multiple tokens share a common prefix.
-        """
-        for token, original_text in pii_tokens.items():
-            if token in text:
-                text = text.replace(token, original_text)
-            else:
-                # FALLBACK: Handle truncated tokens (token cut off by max_tokens)
-                # Only check at the very end of the text.
-                min_overlap = min(20, len(token) // 2)
-                for i in range(max(0, len(text) - len(token)), len(text)):
-                    sub = text[i:]
-                    if token.startswith(sub) and len(sub) >= min_overlap:
-                        text = text[:i] + original_text
-                        break
-        return text
+        """Replace this request's PII tokens in *text*, including forms the model rewrote, with their values."""
+        replaced: Final = reduce(lambda acc, item: acc.replace(*item), pii_tokens.items(), text)
+        restored: Final = _unmask_token_variants(replaced, pii_tokens)
+        # A token cut off by max_tokens at the very end of the text. Tokens of one type share their
+        # "<TYPE_" prefix, so restore only when the cut-off tail matches exactly one token.
+        for i in range(max(0, len(restored) - 64), len(restored)):
+            sub = restored[i:]
+            if not sub.startswith("<"):
+                continue
+            matches = [t for t in pii_tokens if t != sub and t.startswith(sub) and len(sub) > t.rfind("_") + 2]
+            if len(matches) == 1:
+                return restored[:i] + pii_tokens[matches[0]]
+        return restored
 
     @staticmethod
     def _is_anthropic_message_response(
@@ -1765,6 +1841,10 @@ class _OPTIONAL_PresidioPIIMasking(CustomGuardrail):
         processor: Final = self._pii_processor(request_data, mode)
         pii_processed_text: Final = processor.text
         pii_processed_arguments: Final = processor.json
+        # A structured reply is JSON, so restored values need escaping or a quote in a name breaks it.
+        pii_processed_content: Final[Callable[[str], Awaitable[str]]] = (
+            processor.json if mode == "unmask" else processor.text
+        )
         for choice in response.choices:
             message: Message | None = getattr(choice, "message", None)
             if message is None:
@@ -1773,15 +1853,15 @@ class _OPTIONAL_PresidioPIIMasking(CustomGuardrail):
             # 1. Process content
             content = getattr(message, "content", None)
             if isinstance(content, str):
-                message.content = await pii_processed_text(content)
+                message.content = await pii_processed_content(content)
             elif isinstance(content, list):
                 for item in content:
                     if not isinstance(item, dict):
                         continue
                     text_value = item.get("text")
-                    if text_value is None:
+                    if not isinstance(text_value, str):
                         continue
-                    item["text"] = await pii_processed_text(text_value)
+                    item["text"] = await pii_processed_content(text_value)
 
             await self._process_server_tool_calls_for_pii(message, pii_processed_arguments)
 

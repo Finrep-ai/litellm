@@ -12034,6 +12034,10 @@ class TestPreCallWithFallbacksOnLocalRateLimit:
         primary_model = "gpt-4.1"
         fallback_model = "gpt-4.1-mini"
         structured_guardrail = {"pii-guard": {"extra_body": {"threshold": 0.5}}}
+        from litellm.proxy.guardrails import guardrail_helpers
+
+        # Request-body guardrails must be loaded on the proxy, or the request is refused.
+        monkeypatch.setattr(guardrail_helpers, "loaded_guardrail_names", lambda: frozenset({"pii-guard"}))
         key = self._otel_key(model_rpm_limit={primary_model: 1})
         rig = self._v3_limiter_rig(monkeypatch, key, [{primary_model: [fallback_model]}])
         request = {
