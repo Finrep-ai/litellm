@@ -1,3 +1,4 @@
+import hashlib
 import json
 import re
 from collections.abc import AsyncIterator
@@ -21,9 +22,10 @@ _MASTER_KEY: Final = "sk-presidio-http-test"
 _PNG: Final = "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg=="
 
 
-def _detector_app() -> web.Application:
+def _detector_app(scanned: list[str]) -> web.Application:
     async def analyze(request: web.Request) -> web.Response:
         text: Final = (await request.json()).get("text") or ""
+        scanned.append(text)
         return web.json_response(
             [
                 {"entity_type": entity_type, "start": m.start(), "end": m.end(), "score": 0.9}
@@ -47,6 +49,7 @@ class _Provider:
 
     def __init__(self) -> None:
         self.bodies: Final[list[tuple[str, str]]] = []
+        self.scanned: Final[list[str]] = []
 
     def app(self) -> web.Application:
         async def any_route(request: web.Request) -> web.StreamResponse:
@@ -107,7 +110,7 @@ async def _proxy(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> AsyncIterat
     from litellm.proxy.proxy_server import app, cleanup_router_config_variables, initialize
 
     provider: Final = _Provider()
-    async with TestServer(_detector_app()) as detector, TestServer(provider.app()) as upstream:
+    async with TestServer(_detector_app(provider.scanned)) as detector, TestServer(provider.app()) as upstream:
         base: Final = str(upstream.make_url("/v1"))
         config: Final = {
             "model_list": [
@@ -204,6 +207,56 @@ async def test_short_and_upper_case_forms_of_a_company_reach_the_provider_linked
         f"<ORGANIZATION_{word[1]}> paid 60. Total for <ORGANIZATION_{word[1]}>?"
     )
     assert reply.json()["choices"][0]["message"]["content"] == question
+
+
+def _digest(text: str) -> str:
+    return hashlib.sha256(text.encode()).hexdigest()
+
+
+async def test_vouched_public_text_is_not_scanned_but_still_hides_the_chats_names(tmp_path, monkeypatch) -> None:
+    """Scanning Finrep's own handbooks cost minutes; a filing must still not reveal who a token stands for."""
+    filing: Final = "Annual report of Bluepeak. Registrant: Bluepeak. Auditor: Ada Quill."
+    messages: Final = [
+        {"role": "user", "content": "Summarise the filing for Bluepeak"},
+        {"role": "assistant", "content": None, "tool_calls": [_tool_call("call_1", "{}")]},
+        {"role": "tool", "tool_call_id": "call_1", "content": filing},
+    ]
+    async with _proxy(tmp_path, monkeypatch) as (client, provider):
+        reply = await client.post(
+            "/v1/chat/completions", json=_chat(messages, metadata={"pii_public_text": [_digest(filing)]})
+        )
+
+    assert reply.status_code == 200, reply.text
+    assert filing not in provider.scanned
+    sent: Final = json.loads(provider.bodies[-1][1])["messages"]
+    assert "bluepeak" not in json.dumps(sent).casefold()
+    # A name found only in public text identifies nobody in the chat, so it stays readable.
+    assert _NAME in sent[2]["content"]
+    assert reply.json()["choices"][0]["message"]["content"] == filing
+
+
+@pytest.mark.parametrize(
+    ("role", "vouched"),
+    [
+        pytest.param("user", f"Notes by {_NAME}", id="text-changed-since-it-was-vouched-for"),
+        pytest.param("system", f"Notes by {_NAME}.", id="system-prompt-carries-org-details"),
+        pytest.param("assistant", f"Notes by {_NAME}.", id="reply-quotes-the-user"),
+    ],
+)
+async def test_text_that_is_not_exactly_vouched_public_text_is_scanned(tmp_path, monkeypatch, role, vouched) -> None:
+    """A wrong or stale digest must cost a scan, never a leak."""
+    messages: Final = [{"role": role, "content": f"Notes by {_NAME}."}, {"role": "user", "content": "Go on"}]
+    async with _proxy(tmp_path, monkeypatch) as (client, provider):
+        reply = await client.post(
+            "/v1/chat/completions", json=_chat(messages, metadata={"pii_public_text": [_digest(vouched)]})
+        )
+
+    assert reply.status_code == 200, reply.text
+    assert provider.bodies and not provider.saw_the_name()
+
+
+def _tool_call(call_id: str, arguments: str) -> dict[str, object]:
+    return {"id": call_id, "type": "function", "function": {"name": "lookup", "arguments": arguments}}
 
 
 @pytest.mark.parametrize(

@@ -158,6 +158,24 @@ _CHAT_COMPLETION_CALL_TYPES: Final = frozenset({"completion", "acompletion"})
 _TOKEN_VARIANT_RE: Final = re.compile(r"(?:&lt;|\\?<)?\b([A-Za-z][A-Za-z_]*?)_([0-9A-Fa-f]{6,})\b(?:&gt;|\\?>)?")
 
 
+def _text_digest(text: str) -> str:
+    return hashlib.sha256(text.encode("utf-8", "surrogatepass")).hexdigest()
+
+
+def _public_text_digests(request_data: Mapping[str, object]) -> frozenset[str]:
+    """SHA-256 of each message text the caller vouches is public, from ``metadata.pii_public_text``.
+
+    A digest covers one exact text, so an edited or truncated copy is scanned like any other.
+    """
+    metadata: Final = _dict_of(request_data.get("metadata")) or {}
+    digests: Final = metadata.get("pii_public_text")
+    return frozenset(d for d in digests if isinstance(d, str)) if isinstance(digests, list) else frozenset()
+
+
+async def _unscanned(text: str) -> str:
+    return text
+
+
 @dataclass(frozen=True, slots=True)
 class _PlainNameWords:
     """Words that identify no one, by where they may stand around a name's first identifying word."""
@@ -1618,6 +1636,19 @@ class _OPTIONAL_PresidioPIIMasking(CustomGuardrail):
                 message="This guardrail cannot mask non-text message parts",
                 should_wrap_with_default_message=False,
             )
+        public_text: Final = _public_text_digests(request_data) if output_parse_pii else frozenset[str]()
+
+        def masked_text(role: object, text: str) -> Awaitable[str]:
+            if role in ("tool", "user") and _text_digest(text) in public_text:
+                # Not scanned, but names detected elsewhere in the request are still masked in it below.
+                return _unscanned(text)
+            return self.check_pii(
+                text=text,
+                output_parse_pii=output_parse_pii,
+                presidio_config=presidio_config,
+                request_data=request_data,
+            )
+
         tasks: Final = list[Awaitable[str]]()
         task_mappings: list[MessageTextSlot] = []
         masked_arguments: Final = self._pii_masker(output_parse_pii, presidio_config, request_data).json
@@ -1631,28 +1662,14 @@ class _OPTIONAL_PresidioPIIMasking(CustomGuardrail):
             if content is None:
                 continue
             if isinstance(content, str):
-                tasks.append(
-                    self.check_pii(
-                        text=content,
-                        output_parse_pii=output_parse_pii,
-                        presidio_config=presidio_config,
-                        request_data=request_data,
-                    )
-                )
+                tasks.append(masked_text(m.get("role"), content))
                 task_mappings.append((msg_idx, None))
             elif isinstance(content, list):
                 for content_idx, c in enumerate(content):
                     text_str = c.get("text", None)
                     if text_str is None:
                         continue
-                    tasks.append(
-                        self.check_pii(
-                            text=text_str,
-                            output_parse_pii=output_parse_pii,
-                            presidio_config=presidio_config,
-                            request_data=request_data,
-                        )
-                    )
+                    tasks.append(masked_text(m.get("role"), text_str))
                     task_mappings.append((msg_idx, int(content_idx)))
                 styles = message_speech_styles(m)
                 tasks.extend(
