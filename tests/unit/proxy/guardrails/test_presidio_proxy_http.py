@@ -16,6 +16,7 @@ from litellm.proxy.guardrails.guardrail_registry import IN_MEMORY_GUARDRAIL_HAND
 
 _NAME: Final = "Ada Quill"
 _NAME_PATTERN: Final = re.compile(re.escape(_NAME))
+_ORG_PATTERN: Final = re.compile(r"BLUEPEAK HOLDINGS INC\.|Bluepeak Holdings Inc\.|Bluepeak")
 _MASTER_KEY: Final = "sk-presidio-http-test"
 _PNG: Final = "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg=="
 
@@ -25,8 +26,9 @@ def _detector_app() -> web.Application:
         text: Final = (await request.json()).get("text") or ""
         return web.json_response(
             [
-                {"entity_type": "PERSON", "start": m.start(), "end": m.end(), "score": 0.9}
-                for m in _NAME_PATTERN.finditer(text)
+                {"entity_type": entity_type, "start": m.start(), "end": m.end(), "score": 0.9}
+                for pattern, entity_type in ((_NAME_PATTERN, "PERSON"), (_ORG_PATTERN, "ORGANIZATION"))
+                for m in pattern.finditer(text)
             ]
         )
 
@@ -130,7 +132,7 @@ async def _proxy(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> AsyncIterat
                         "presidio_filter_scope": "input",
                         "presidio_analyzer_api_base": str(detector.make_url("/")),
                         "presidio_anonymizer_api_base": str(detector.make_url("/")),
-                        "pii_entities_config": {"PERSON": "MASK"},
+                        "pii_entities_config": {"PERSON": "MASK", "ORGANIZATION": "MASK"},
                     },
                 }
             ],
@@ -182,6 +184,26 @@ async def test_a_streamed_masked_chat_is_restored(tmp_path, monkeypatch) -> None
         if line.startswith("data: {")
     )
     assert text == f"Hi {_NAME}"
+
+
+async def test_short_and_upper_case_forms_of_a_company_reach_the_provider_linked(tmp_path, monkeypatch) -> None:
+    """Fina summed one company as two when its full and short names got unrelated tokens."""
+    question: Final = (
+        "BLUEPEAK HOLDINGS INC. | 40\nBluepeak Holdings Inc. paid 40 and Bluepeak paid 60. Total for Bluepeak?"
+    )
+    async with _proxy(tmp_path, monkeypatch) as (client, provider):
+        reply = await client.post("/v1/chat/completions", json=_chat([{"role": "user", "content": question}]))
+
+    assert reply.status_code == 200, reply.text
+    sent: Final = json.loads(provider.bodies[-1][1])["messages"][-1]["content"]
+    assert "bluepeak" not in sent.casefold()
+    word: Final = re.search(r"<ORGANIZATION_([0-9a-f]{6})> Holdings Inc\. paid 40", sent)
+    assert word is not None, sent
+    assert sent == (
+        f"<ORGANIZATION_UPPER_{word[1]}> HOLDINGS INC. | 40\n<ORGANIZATION_{word[1]}> Holdings Inc. paid 40 and "
+        f"<ORGANIZATION_{word[1]}> paid 60. Total for <ORGANIZATION_{word[1]}>?"
+    )
+    assert reply.json()["choices"][0]["message"]["content"] == question
 
 
 @pytest.mark.parametrize(

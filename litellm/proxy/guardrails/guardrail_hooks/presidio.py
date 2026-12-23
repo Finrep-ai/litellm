@@ -158,6 +158,61 @@ _CHAT_COMPLETION_CALL_TYPES: Final = frozenset({"completion", "acompletion"})
 _TOKEN_VARIANT_RE: Final = re.compile(r"(?:&lt;|\\?<)?\b([A-Za-z][A-Za-z_]*?)_([0-9A-Fa-f]{6,})\b(?:&gt;|\\?>)?")
 
 
+@dataclass(frozen=True, slots=True)
+class _PlainNameWords:
+    """Words that identify no one, by where they may stand around a name's first identifying word."""
+
+    before: frozenset[str]
+    between: frozenset[str]
+    after: frozenset[str]
+
+
+_LEGAL_FORMS: Final = frozenset(
+    {
+        *("inc", "incorporated", "corp", "corporation", "co", "company", "companies"),
+        *("ltd", "limited", "llc", "llp", "lp", "plc", "pvt", "private", "pte", "pty", "gmbh", "ag", "sa", "nv", "bv"),
+        *("holdings", "holding", "group"),
+    }
+)
+# Kept visible only in their usual place, so a surname such as "De" or a brand such as "SA Steel" is still masked.
+_PLAIN_NAME_WORDS: Final = MappingProxyType(
+    {
+        "ORGANIZATION": _PlainNameWords(
+            before=frozenset({"the"}),
+            between=frozenset({"&", "and", "of", "for", "the", *_LEGAL_FORMS}),
+            after=frozenset({"&", "and", *_LEGAL_FORMS}),
+        ),
+        "PERSON": _PlainNameWords(
+            before=frozenset({"mr", "mrs", "ms", "miss", "mx", "dr", "prof", "sir", "shri", "smt", "ca"}),
+            between=frozenset(),
+            after=frozenset({"jr", "sr", "ii", "iii", "iv"}),
+        ),
+    }
+)
+_NAME_WORD_TOKEN: Final = re.compile(r"<(PERSON|ORGANIZATION)(?:_UPPER|_LOWER)?_[0-9a-f]{6,}>")
+_ANY_TOKEN: Final = re.compile(r"(<[A-Z][A-Z_]*_[0-9a-f]{6,}>)")
+# Leading punctuation, the word, then a possessive and trailing punctuation.
+_NAME_WORD_EDGES: Final = re.compile(r"([^\w&]*)(.*?)((?:['’][sS])?[^\w&]*)", re.DOTALL)
+
+
+def _plain_name_words(plain: _PlainNameWords, words: Sequence[str]) -> tuple[bool, ...] | None:
+    """Mark which words of a name may stay visible, or None when no word identifies anyone."""
+    keys: Final = tuple(word.casefold().replace(".", "") for word in words)
+    named: Final = tuple(
+        i for i, key in enumerate(keys) if key and key not in plain.before | plain.between | plain.after
+    )
+    if not named:
+        return None
+    first, last = named[0], named[-1]
+    return tuple(
+        not key
+        or (i < first and key in plain.before)
+        or (first < i < last and key in plain.between)
+        or (i > last and key in plain.after)
+        for i, key in enumerate(keys)
+    )
+
+
 def _unmask_token_variants(text: str, pii_tokens: Mapping[str, str]) -> str:
     """Restore rewritten forms of this request's tokens; anything else is left as written."""
     if not pii_tokens or "_" not in text:
@@ -1279,11 +1334,82 @@ class _OPTIONAL_PresidioPIIMasking(CustomGuardrail):
 
         for run in reversed(runs):
             original = text[run.start : run.end]
-            replacement = self._stable_token(run.entity_type, original, pii_tokens)
-            pii_tokens[replacement] = original
+            replacement = self._masked_value(run.entity_type, original, pii_tokens)
             new_text = new_text[: run.start] + replacement + new_text[run.end :]
             masked_entity_count[run.entity_type] = masked_entity_count.get(run.entity_type, 0) + 1
         return new_text
+
+    @classmethod
+    def _masked_value(cls, entity_type: str, value: str, pii_tokens: dict[str, str]) -> str:
+        """Return the masked form of one detection and record its tokens in ``pii_tokens``."""
+        plain_words: Final = _PLAIN_NAME_WORDS.get(entity_type)
+        if plain_words is not None:
+            pieces: Final = tuple(map(_NAME_WORD_EDGES.fullmatch, re.split(r"(\s+)", value)))
+            plain: Final = _plain_name_words(plain_words, tuple(piece.group(2) if piece else "" for piece in pieces))
+            if plain is not None:
+                # A token per word lets "Bluepeak" and "BLUEPEAK Holdings Inc." share one, as their text does.
+                return "".join(
+                    piece.group(0)
+                    if is_plain
+                    else piece.group(1) + cls._name_word_token(entity_type, piece.group(2), pii_tokens) + piece.group(3)
+                    for piece, is_plain in zip(pieces, plain, strict=True)
+                    if piece is not None
+                )
+        token: Final = cls._stable_token(entity_type, value, pii_tokens)
+        pii_tokens[token] = value
+        return token
+
+    @classmethod
+    def _with_name_words_spread(cls, texts: Sequence[str], pii_tokens: dict[str, str]) -> list[str]:
+        """Mask every capitalised occurrence of a name word detected anywhere in the request.
+
+        The detector misses a name used as a modifier ("the Bluepeak row") that it finds elsewhere in the request.
+        """
+        types: Final[dict[str, str]] = {}
+        for token, value in sorted(pii_tokens.items()):
+            match = _NAME_WORD_TOKEN.fullmatch(token)
+            plain = any(
+                value.casefold().replace(".", "") in w.before | w.between | w.after for w in _PLAIN_NAME_WORDS.values()
+            )
+            if (
+                match is not None
+                and sum(map(str.isalpha, value)) >= 3
+                and not plain
+                and not any(map(str.isspace, value))
+            ):
+                types.setdefault(value.casefold(), match.group(1))
+        if not types:
+            return list(texts)
+        words: Final = re.compile(
+            r"(?<![\w@./])(" + "|".join(map(re.escape, sorted(types, key=len, reverse=True))) + r")(?![\w@])",
+            re.IGNORECASE,
+        )
+
+        def masked(match: re.Match[str]) -> str:
+            word: Final = match.group(1)
+            # Lower case is how ordinary words are written ("working capital"); a name is capitalised.
+            if not word[0].isupper():
+                return word
+            return cls._name_word_token(types[word.casefold()], word, pii_tokens)
+
+        def spread(text: str) -> str:
+            pieces: Final = _ANY_TOKEN.split(text)
+            return "".join(piece if i % 2 else words.sub(masked, piece) for i, piece in enumerate(pieces))
+
+        return [spread(text) for text in texts]
+
+    @staticmethod
+    def _name_word_token(entity_type: str, word: str, pii_tokens: dict[str, str]) -> str:
+        """Return the token for one word of a name: its hash ignores type and case, its label keeps the case."""
+        digest: Final = hmac.new(_TOKEN_KEY, f"name\x00{word.casefold()}".encode(), hashlib.sha256).hexdigest()
+        letters: Final = sum(map(str.isalpha, word))
+        # Code the model writes may match "BLUEPEAK" exactly, so each spelling restores as written.
+        case: Final = "_UPPER" if letters > 1 and word.isupper() else "_LOWER" if letters > 1 and word.islower() else ""
+        for length in (6, 10, 16, len(digest)):
+            token = f"<{entity_type}{case}_{digest[:length]}>"
+            if pii_tokens.setdefault(token, word) == word:
+                return token
+        raise AssertionError("a full-length digest names one word")
 
     @staticmethod
     def _stable_token(entity_type: str, value: str, pii_tokens: Mapping[str, str]) -> str:
@@ -1540,7 +1666,10 @@ class _OPTIONAL_PresidioPIIMasking(CustomGuardrail):
                 )
                 task_mappings.extend((msg_idx, content_idx, "style") for content_idx, _ in styles)
 
-        gathered: Final = await asyncio.gather(*tasks, *argument_tasks)
+        detected: Final = await asyncio.gather(*tasks, *argument_tasks)
+        metadata: Final = _dict_of(request_data.get("metadata")) or {}
+        pii_tokens: Final = cast("dict[str, str]", metadata.get("pii_tokens") or {})  # cast-ok: this hook's map
+        gathered: Final = self._with_name_words_spread(detected, pii_tokens) if output_parse_pii else detected
         responses: Final = gathered[: len(tasks)]
         for function, masked in zip(argument_targets, gathered[len(tasks) :], strict=True):
             function["arguments"] = masked
