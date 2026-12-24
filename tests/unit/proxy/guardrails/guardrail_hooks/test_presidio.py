@@ -39,6 +39,7 @@ from litellm.proxy.guardrails.guardrail_hooks.presidio import (
     _classify_completed_frames,
     _coalesce_first_sse_frame,
     _SsePreface,
+    _with_json_text_changed,
 )
 from litellm.proxy.guardrails.guardrail_initializers import initialize_presidio
 from litellm.proxy.policy_engine.pipeline_executor import UndeliverableStreamRewrite
@@ -5351,18 +5352,16 @@ async def test_anonymize_text_uses_correct_positions_with_parse_pii():
     # pii_tokens must map numbered tokens back to correct original values
     pii_tokens = request_data["metadata"]["pii_tokens"]
     token_values = set(pii_tokens.values())
-    assert "John Smith" in token_values
+    assert {"John", "Smith"} <= token_values
     assert "john@example.com" in token_values
     assert "555-867-5309" in token_values
 
     by_value = {v: k for k, v in pii_tokens.items()}
-    assert by_value["John Smith"].startswith("<PERSON_")
+    name = f"{by_value['John']} {by_value['Smith']}"
+    assert name.startswith("<PERSON_")
     assert by_value["john@example.com"].startswith("<EMAIL_ADDRESS_")
     assert by_value["555-867-5309"].startswith("<PHONE_NUMBER_")
-    assert (
-        result
-        == f"My name is {by_value['John Smith']}, my email is {by_value['john@example.com']}, phone {by_value['555-867-5309']}"
-    )
+    assert result == f"My name is {name}, my email is {by_value['john@example.com']}, phone {by_value['555-867-5309']}"
 
 
 def test_unmask_sse_bytes_chunk_replaces_text_delta():
@@ -5415,8 +5414,9 @@ def _with_stable_tokens(
     expected_masked: Sequence[str], expected_tokens: Mapping[str, str]
 ) -> tuple[tuple[str, ...], dict[str, str]]:
     """Swap the readable placeholders in an expectation for the stable tokens the guardrail issues."""
+    issued: Final[dict[str, str]] = {}
     stable: Final = {
-        placeholder: OPTIONAL_PresidioPIIMasking._stable_token(placeholder[1 : placeholder.rfind("_")], value, {})
+        placeholder: OPTIONAL_PresidioPIIMasking._masked_value(placeholder[1 : placeholder.rfind("_")], value, issued)
         for placeholder, value in expected_tokens.items()
     }
     masked: list[str] = []
@@ -5424,7 +5424,7 @@ def _with_stable_tokens(
         for placeholder, token in stable.items():
             text = text.replace(placeholder, token)
         masked.append(text)
-    return tuple(masked), {stable[placeholder]: value for placeholder, value in expected_tokens.items()}
+    return tuple(masked), issued
 
 
 @pytest.mark.parametrize(
@@ -7454,11 +7454,11 @@ async def test_pre_call_gives_one_token_per_value_across_messages_and_masks_tool
     sent = json.dumps(out["messages"])
     assert not any(name in sent for name in names)
     pii_tokens = out["metadata"]["pii_tokens"]
-    assert sorted(pii_tokens.values()) == sorted(names)
-    org = next(t for t, v in pii_tokens.items() if v == "Fabrikam Steel")
+    assert sorted(pii_tokens.values()) == ["Contoso", "Fabrikam", "Nair", "Priya", "Steel"]
+    org = OPTIONAL_PresidioPIIMasking._masked_value("ORGANIZATION", "Fabrikam Steel", {})
     assert org in out["messages"][0]["content"] and org in out["messages"][2]["content"]
     assert out["messages"][1]["tool_calls"][0]["function"]["arguments"] == '{"q": "%s revenue"}' % org
-    priya = next(t for t, v in pii_tokens.items() if v == "Priya Nair")
+    priya = OPTIONAL_PresidioPIIMasking._masked_value("PERSON", "Priya Nair", {})
     assert out["messages"][3]["content"][0]["text"] == f"Copy {priya} on the reply."
 
 
@@ -7497,6 +7497,243 @@ def test_stable_tokens_do_not_collide_between_values():
     assert second != first and second.startswith("<PERSON_")
 
 
+@pytest.mark.parametrize(
+    ("entity_type", "first", "second", "shared_word"),
+    [
+        pytest.param("ORGANIZATION", "Bluepeak Holdings Inc.", "Bluepeak", "Bluepeak", id="legal-suffix"),
+        pytest.param("ORGANIZATION", "Bluepeak Capital", "Bluepeak Holdings", "Bluepeak", id="shared-first-word"),
+        pytest.param("PERSON", "Priya Nair", "Ms. Nair's", "Nair", id="surname-with-title-and-possessive"),
+    ],
+)
+def test_names_sharing_a_word_share_its_token(entity_type, first, second, shared_word) -> None:
+    """Fina added up one company as two when its full and short names had unrelated tokens."""
+    tokens: Final[dict[str, str]] = {}
+    masked: Final = tuple(OPTIONAL_PresidioPIIMasking._masked_value(entity_type, v, tokens) for v in (first, second))
+    (word_token,) = (token for token, value in tokens.items() if value == shared_word)
+    assert all(word_token in m for m in masked)
+    assert not any(shared_word in m for m in masked)
+    assert OPTIONAL_PresidioPIIMasking._unmask_pii_text(" | ".join(masked), tokens) == f"{first} | {second}"
+
+
+def test_a_name_word_keeps_its_hash_across_types_and_letter_case() -> None:
+    """A table header in capitals and a sentence must point at one company, and each restores as written."""
+    tokens: Final[dict[str, str]] = {}
+    masked: Final = [
+        OPTIONAL_PresidioPIIMasking._masked_value(entity_type, value, tokens)
+        for entity_type, value in (
+            ("ORGANIZATION", "BLUEPEAK HOLDINGS INC."),
+            ("ORGANIZATION", "Bluepeak"),
+            ("ORGANIZATION", "bluepeak"),
+            ("PERSON", "Bluepeak"),
+        )
+    ]
+    hashes: Final = {token.rsplit("_", 1)[1] for token in tokens}
+    assert len(hashes) == 1
+    assert [m.split(">")[0] + ">" for m in masked] == [
+        f"<ORGANIZATION_UPPER_{next(iter(hashes))}",
+        f"<ORGANIZATION_{next(iter(hashes))}",
+        f"<ORGANIZATION_LOWER_{next(iter(hashes))}",
+        f"<PERSON_{next(iter(hashes))}",
+    ]
+    assert OPTIONAL_PresidioPIIMasking._unmask_pii_text("|".join(masked), tokens) == (
+        "BLUEPEAK HOLDINGS INC.|Bluepeak|bluepeak|Bluepeak"
+    )
+
+
+def test_two_spellings_of_one_word_get_two_tokens() -> None:
+    """Both spellings must restore exactly, so a second one lengthens the hash instead of sharing the token."""
+    tokens: Final[dict[str, str]] = {}
+    first: Final = OPTIONAL_PresidioPIIMasking._masked_value("ORGANIZATION", "Bluepeak", tokens)
+    second: Final = OPTIONAL_PresidioPIIMasking._masked_value("ORGANIZATION", "BluePeak", tokens)
+    assert first != second and second.startswith(first[:-1])
+    assert OPTIONAL_PresidioPIIMasking._unmask_pii_text(f"{first} {second}", tokens) == "Bluepeak BluePeak"
+
+
+@pytest.mark.parametrize(
+    ("entity_type", "value"),
+    [
+        pytest.param("ORGANIZATION", "The Group", id="only-plain-words"),
+        pytest.param("ORGANIZATION", "L.L.C.", id="dotted-legal-form"),
+        pytest.param("EMAIL_ADDRESS", "priya.nair@bluepeak.example", id="not-a-name"),
+        pytest.param("PERSON", "Priya", id="one-word"),
+        pytest.param("PERSON", "\u0936\u0930\u094d\u092e\u093e", id="word-ending-in-a-vowel-sign"),
+    ],
+)
+def test_a_value_without_a_plain_word_to_show_is_one_token(entity_type, value) -> None:
+    """Nothing of a detection may stay visible unless it is a legal form, title or joining word."""
+    tokens: Final[dict[str, str]] = {}
+    masked: Final = OPTIONAL_PresidioPIIMasking._masked_value(entity_type, value, tokens)
+    assert re.fullmatch(rf"<{entity_type}_[0-9a-f]{{6}}>", masked)
+    assert tokens == {masked: value}
+
+
+def test_only_legal_forms_titles_and_joining_words_stay_visible() -> None:
+    """Every other word of a name, generic or not, is a token."""
+    tokens: Final[dict[str, str]] = {}
+    masked: Final = OPTIONAL_PresidioPIIMasking._masked_value(
+        "ORGANIZATION", "The Anand  Logistics & Capital (India)\nPvt. Ltd.", tokens
+    )
+    assert re.fullmatch(
+        r"The <ORGANIZATION_\w+>  <ORGANIZATION_\w+> & <ORGANIZATION_\w+> \(<ORGANIZATION_\w+>\)\nPvt\. Ltd\.", masked
+    ), masked
+    assert sorted(tokens.values()) == ["Anand", "Capital", "India", "Logistics"]
+
+
+@pytest.mark.parametrize(
+    ("entity_type", "value", "visible"),
+    [
+        pytest.param("PERSON", "Sumit De", (), id="surname-that-is-also-a-particle"),
+        pytest.param("ORGANIZATION", "SA Steel Ltd", ("Ltd",), id="legal-form-leading-a-brand"),
+        pytest.param("ORGANIZATION", "Holdings Bluepeak", (), id="legal-form-before-the-name"),
+        pytest.param("PERSON", "CA Priya Nair Jr.", ("CA", "Jr."), id="title-and-suffix"),
+        pytest.param("PERSON", "Ada J.R.", (), id="initials-that-spell-a-suffix"),
+        pytest.param("ORGANIZATION", "Bluepeak L.L.C.", ("L.L.C.",), id="dotted-legal-form"),
+        pytest.param("PERSON", "Priya Ltd", (), id="legal-form-in-a-person"),
+        pytest.param("ORGANIZATION", "Bank of the West", ("of", "the"), id="joining-words"),
+    ],
+)
+def test_plain_words_stay_visible_only_in_their_usual_place(entity_type, value, visible) -> None:
+    """A surname like "De" or a brand like "SA" must be masked even though the same word elsewhere is generic."""
+    tokens: Final[dict[str, str]] = {}
+    masked: Final = OPTIONAL_PresidioPIIMasking._masked_value(entity_type, value, tokens)
+    assert tuple(word for word in masked.split() if not word.startswith("<")) == visible, masked
+    assert OPTIONAL_PresidioPIIMasking._unmask_pii_text(masked, tokens) == value
+
+
+def test_word_tokens_do_not_depend_on_the_order_texts_are_masked() -> None:
+    """A request's texts are masked concurrently, so finishing order must not change any token."""
+    values: Final = [
+        ("ORGANIZATION", "Bluepeak Holdings Inc."),
+        ("PERSON", "Priya Nair"),
+        *(("ORGANIZATION", word) for word in ("BLUEPEAK", "BluePeak", "BluEpeak", "BlUepeak", "BLuepeak")),
+    ]
+    forward: Final[dict[str, str]] = {}
+    backward: Final[dict[str, str]] = {}
+    ahead: Final = [OPTIONAL_PresidioPIIMasking._masked_value(t, v, forward) for t, v in values]
+    behind: Final = [OPTIONAL_PresidioPIIMasking._masked_value(t, v, backward) for t, v in reversed(values)]
+    assert ahead == behind[::-1] and forward == backward
+
+
+@pytest.mark.asyncio
+async def test_a_name_word_the_detector_missed_is_masked_wherever_the_request_shows_it() -> None:
+    """The detector found "Bluepeak Holdings Inc." but missed "the Bluepeak row", which then reached the model."""
+    guardrail = _restoring_guardrail(pii_entities_config={"PERSON": "MASK", "ORGANIZATION": "MASK"})
+    sent_messages = [
+        {"role": "user", "content": "Ledger: BLUEPEAK HOLDINGS INC.,40"},
+        {
+            "role": "assistant",
+            "content": None,
+            "tool_calls": [
+                {"id": "t1", "type": "function", "function": {"name": "f", "arguments": '{"entity": "Bluepeak"}'}}
+            ],
+        },
+        {"role": "tool", "tool_call_id": "t1", "content": "40"},
+        {"role": "user", "content": [{"type": "text", "text": "Keep only the Bluepeak row; Nair-led team."}]},
+        {"role": "user", "content": "Ask Priya Nair."},
+    ]
+    data = {"messages": copy.deepcopy(sent_messages), "metadata": {}}
+    with _stub_analyzer(guardrail, {"BLUEPEAK HOLDINGS INC.": "ORGANIZATION", "Priya Nair": "PERSON"}):
+        out = await guardrail.async_pre_call_hook(user_api_key_dict=None, cache=None, data=data, call_type="completion")
+
+    sent = json.dumps(out["messages"])
+    assert not re.search(r"bluepeak|nair|priya", sent, re.IGNORECASE), sent
+    tokens = out["metadata"]["pii_tokens"]
+    bluepeak = OPTIONAL_PresidioPIIMasking._masked_value("ORGANIZATION", "Bluepeak", {})
+    assert out["messages"][3]["content"][0]["text"].startswith(f"Keep only the {bluepeak} row;")
+    assert json.loads(await _unmask_json(out["messages"][1]["tool_calls"][0]["function"]["arguments"], tokens)) == {
+        "entity": "Bluepeak"
+    }
+    unmask = OPTIONAL_PresidioPIIMasking._unmask_pii_text
+    assert unmask(out["messages"][3]["content"][0]["text"], tokens) == sent_messages[3]["content"][0]["text"]
+
+
+def _spread_after(entity_type: str, name: str, text: str) -> tuple[str, dict[str, str]]:
+    tokens: Final[dict[str, str]] = {}
+    OPTIONAL_PresidioPIIMasking._masked_value(entity_type, name, tokens)
+    return OPTIONAL_PresidioPIIMasking._name_word_spreader(tokens)(text), tokens
+
+
+@pytest.mark.parametrize(
+    ("name", "text"),
+    [
+        pytest.param("Ipek", "\u0130pek signed", id="dotted-capital-i"),
+        pytest.param("Stra\u00dfe", "Stra\u00dfe signed", id="sharp-s"),
+        pytest.param("Jos\u00e9", "Jose\u0301 signed", id="accent-written-as-its-own-character"),
+        pytest.param("Weiß", "WEISS signed", id="sharp-s-in-capitals"),
+        pytest.param("Ipek", "I\u0307pek signed", id="dot-as-its-own-character"),
+        pytest.param("Dvořák", "Dvořa\u0301k signed", id="one-accent-of-two-as-its-own-character"),
+        pytest.param("Díaz", "Dı\u0301az signed", id="accent-on-a-dotless-i"),
+        pytest.param("김민수", "\u1100\u1175\u11b7\u1106\u1175\u11ab\u1109\u116e signed", id="korean-letters-apart"),
+        pytest.param("M.R.S. Patel", "M.R.S signed", id="initials-that-spell-a-title"),
+        pytest.param("\u5f20\u5c0f\u660e", "\u5f20\u5c0f\u660e signed", id="script-without-capitals"),
+        pytest.param("Bluepeak", r"x = 1\nBluepeak signed", id="after-an-escaped-line-break"),
+    ],
+)
+def test_a_missed_name_is_masked_however_it_is_written(name, text) -> None:
+    """Each of these reached the model or failed the call while the same name was masked elsewhere."""
+    spread, tokens = _spread_after("PERSON", name, text)
+    assert re.search(r"<PERSON_(UPPER_)?[0-9a-f]+> signed$", spread), spread
+    assert OPTIONAL_PresidioPIIMasking._unmask_pii_text(spread, tokens) == text
+
+
+def test_an_escaped_line_break_is_not_read_as_the_first_letter_of_a_name() -> None:
+    """After "\\n", "Ash" was taken for "nAsh", which dropped the line break and named someone else."""
+    tokens: Final[dict[str, str]] = {}
+    ash: Final = OPTIONAL_PresidioPIIMasking._masked_value("PERSON", "Nash Ash", tokens).split()[1]
+    assert OPTIONAL_PresidioPIIMasking._name_word_spreader(tokens)(r"x\nAsh signed") == rf"x\n{ash} signed"
+
+
+@pytest.mark.parametrize(
+    ("name", "arguments", "is_masked"),
+    [
+        pytest.param("Bluepeak", '{"code": "x = 1\\nBluepeak = 2"}', True, id="after-a-line-break"),
+        pytest.param("Bluepeak", '{"q": "\\u0042luepeak"}', True, id="escaped-letter"),
+        pytest.param('Alpha","Beta', '{"one":"Alpha","Beta":42}', False, id="name-that-looks-like-json-syntax"),
+    ],
+)
+def test_spreading_into_tool_arguments_reads_them_as_json(name, arguments, is_masked) -> None:
+    """Changing the raw JSON text missed escaped names and could join two fields into invalid JSON."""
+    tokens: Final[dict[str, str]] = {}
+    OPTIONAL_PresidioPIIMasking._masked_value("ORGANIZATION", name, tokens)
+    spread: Final = OPTIONAL_PresidioPIIMasking._name_word_spreader(tokens)
+    changed: Final = _with_json_text_changed(arguments, spread)
+    assert ("Bluepeak" not in str(json.loads(changed)) and changed != arguments) if is_masked else changed == arguments
+
+
+def test_a_detection_that_stops_before_an_accent_covers_it() -> None:
+    """The accent stayed behind, and the full name was then not recognised where the detector missed it."""
+    guard: Final = OPTIONAL_PresidioPIIMasking(mock_testing=True)
+    request: Final[dict[str, dict[str, dict[str, str]]]] = {"metadata": {}}
+    results: Final = [{"start": 0, "end": 4, "entity_type": "PERSON", "score": 0.9}]
+    masked: Final = guard._finalize_presidio_anonymize_numbered_tokens("Jose\u0301 signed", results, request, {})
+    assert re.fullmatch(r"<PERSON_[0-9a-f]+> signed", masked), masked
+    assert list(request["metadata"]["pii_tokens"].values()) == ["Jose\u0301"]
+
+
+def test_a_plain_word_another_detection_takes_for_a_name_is_masked() -> None:
+    """In "John Holding" the surname looks like a legal form to the company detection that covers it."""
+    guard: Final = OPTIONAL_PresidioPIIMasking(mock_testing=True)
+    text: Final = "John Holding signed"
+    results: Final = [
+        {"start": 0, "end": 12, "entity_type": "ORGANIZATION", "score": 0.9},
+        {"start": 5, "end": 12, "entity_type": "PERSON", "score": 0.8},
+    ]
+    masked: Final = guard._finalize_presidio_anonymize_numbered_tokens(text, results, {"metadata": {}}, {})
+    assert "Holding" not in masked and masked.endswith(" signed")
+
+
+def test_spreading_leaves_lower_case_words_legal_forms_and_tokens_alone() -> None:
+    """Lower case is how an ordinary word such as "capital" is written; a missed name is capitalised."""
+    tokens: Final[dict[str, str]] = {}
+    OPTIONAL_PresidioPIIMasking._masked_value("ORGANIZATION", "Bluepeak Capital Group", tokens)
+    OPTIONAL_PresidioPIIMasking._masked_value("ORGANIZATION", "Group", tokens)
+    text: Final = "working capital, bluepeak@corp.example, www.bluepeak.example and Group policy"
+    spread: Final = OPTIONAL_PresidioPIIMasking._name_word_spreader(tokens)
+    assert spread(text) == text
+    gains: Final = spread("Capital Gains")
+    assert gains.endswith(" Gains") and "Capital" not in gains
+
+
 def test_partly_overlapping_spans_are_masked_as_one():
     """Dropping the second of two overlapping spans used to leave its tail unmasked."""
     guard = OPTIONAL_PresidioPIIMasking(mock_testing=True)
@@ -7506,8 +7743,8 @@ def test_partly_overlapping_spans_are_masked_as_one():
         {"start": 6, "end": 19, "entity_type": "ORGANIZATION"},
     ]
     out = guard._finalize_presidio_anonymize_numbered_tokens(text, results, {}, {})
-    assert "Holdings" not in out and "Nair" not in out
-    assert out.endswith(" paid")
+    assert "Priya" not in out and "Nair" not in out
+    assert out.endswith(" Holdings paid")
 
 
 def test_truncated_token_restores_only_an_unambiguous_match():
