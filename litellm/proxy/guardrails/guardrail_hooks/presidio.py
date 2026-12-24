@@ -18,6 +18,7 @@ import re
 import secrets
 import sys
 import threading
+import unicodedata
 from bisect import bisect_left, bisect_right
 from collections.abc import (
     AsyncGenerator,
@@ -165,6 +166,8 @@ class _PlainNameWords:
     before: frozenset[str]
     between: frozenset[str]
     after: frozenset[str]
+    # "L.L.C." is a legal form, but in a person's name "J.R." is initials, not "Jr.".
+    may_be_dotted: bool
 
 
 _LEGAL_FORMS: Final = frozenset(
@@ -181,23 +184,84 @@ _PLAIN_NAME_WORDS: Final = MappingProxyType(
             before=frozenset({"the"}),
             between=frozenset({"&", "and", "of", "for", "the", *_LEGAL_FORMS}),
             after=frozenset({"&", "and", *_LEGAL_FORMS}),
+            may_be_dotted=True,
         ),
         "PERSON": _PlainNameWords(
             before=frozenset({"mr", "mrs", "ms", "miss", "mx", "dr", "prof", "sir", "shri", "smt", "ca"}),
             between=frozenset(),
             after=frozenset({"jr", "sr", "ii", "iii", "iv"}),
+            may_be_dotted=False,
         ),
     }
 )
 _NAME_WORD_TOKEN: Final = re.compile(r"<(PERSON|ORGANIZATION)(?:_UPPER|_LOWER)?_[0-9a-f]{6,}>")
 _ANY_TOKEN: Final = re.compile(r"(<[A-Z][A-Z_]*_[0-9a-f]{6,}>)")
-# Leading punctuation, the word, then a possessive and trailing punctuation.
-_NAME_WORD_EDGES: Final = re.compile(r"([^\w&]*)(.*?)((?:['’][sS])?[^\w&]*)", re.DOTALL)
+
+
+def _identifying_spans(entity_type: str, value: str) -> tuple[tuple[int, int], ...]:
+    """Where a detection has words that may not stay visible: all of it, unless some of its words are plain."""
+    plain_words: Final = _PLAIN_NAME_WORDS.get(entity_type)
+    words: Final = tuple(re.finditer(r"\S+", value))
+    plain: Final = plain_words and _plain_name_words(
+        plain_words, tuple(_split_word_edges(word.group())[1] for word in words)
+    )
+    if not plain:
+        return ((0, len(value)),)
+    return tuple(word.span() for word, is_plain in zip(words, plain, strict=True) if not is_plain)
+
+
+def _is_combining(char: str) -> bool:
+    """Whether this is a vowel sign or accent of the letter before it, which "\\w" leaves out."""
+    return unicodedata.category(char).startswith("M")
+
+
+def _is_word_character(char: str) -> bool:
+    return char.isalnum() or char in "_&" or _is_combining(char)
+
+
+def _split_word_edges(text: str) -> tuple[str, str, str]:
+    """Split into leading punctuation, the word, and a possessive with trailing punctuation."""
+    start: Final = next((i for i, char in enumerate(text) if _is_word_character(char)), len(text))
+    end: Final = next((i for i in range(len(text), start, -1) if _is_word_character(text[i - 1])), start)
+    word: Final = text[start:end]
+    cut: Final = end - 2 if len(word) > 2 and word[-2] in "'’" and word[-1] in "sS" else end
+    return text[:start], text[start:cut], text[cut:]
+
+
+def _folded(text: str) -> str:
+    """The text without letter case, with every accent as its own character and one kind of "i"."""
+    folded: Final = unicodedata.normalize("NFD", unicodedata.normalize("NFD", text).casefold())
+    return folded.replace("i\u0307", "i").replace("\u0131", "i")
+
+
+def _name_key(word: str) -> str:
+    """The form every spelling of a name word shares, whatever its case and however its accents are encoded."""
+    return unicodedata.normalize("NFC", _folded(word))
+
+
+_ESCAPED_SPACE: Final = re.compile(r"\\[nrt]")
+_NON_ASCII_WORD: Final = re.compile(r"((?<!\S)\S*[^\x00-\x7f]\S*)")
+
+
+def _folded_with_offsets(text: str) -> tuple[str, Mapping[int, int] | None]:
+    """The folded text, and the offset in the text of each place a letter starts or ends, if folding moved any.
+
+    A letter and its combining marks fold together. The letter of an escaped line break or tab, as in
+    "\\nBluepeak", becomes a space, so it is not read as part of the word after it.
+    """
+    spaced: Final = _ESCAPED_SPACE.sub("\\\\ ", text)
+    if spaced.isascii():
+        return spaced.lower(), None
+    starts: Final = (i for i, char in enumerate(spaced) if not _is_combining(char))
+    bounds: Final = tuple(dict.fromkeys((0, *starts, len(spaced))))
+    folded: Final = tuple(_folded(spaced[start:end]) for start, end in pairwise(bounds))
+    return "".join(folded), MappingProxyType(dict(zip(accumulate(map(len, folded), initial=0), bounds, strict=True)))
 
 
 def _plain_name_words(plain: _PlainNameWords, words: Sequence[str]) -> tuple[bool, ...] | None:
     """Mark which words of a name may stay visible, or None when no word identifies anyone."""
-    keys: Final = tuple(word.casefold().replace(".", "") for word in words)
+    folded: Final = tuple(map(str.casefold, words))
+    keys: Final = tuple(word.replace(".", "") for word in folded) if plain.may_be_dotted else folded
     named: Final = tuple(
         i for i, key in enumerate(keys) if key and key not in plain.before | plain.between | plain.after
     )
@@ -465,6 +529,14 @@ def _with_json_values(text: str, tokens: Sequence[_JsonToken], values: Sequence[
     return "".join((*encoded, after))
 
 
+def _with_json_text_changed(text: str, change: Callable[[str], str]) -> str:
+    """The text with each string of its JSON changed as a JSON reader decodes it, or changed whole if not JSON."""
+    tokens: Final = _json_tokens(text)
+    if not tokens or not _is_json_or_cut_json(text, tokens):
+        return change(text)
+    return _with_json_values(text, tokens, tuple(change(token.value) for token in tokens))
+
+
 @dataclass(frozen=True, slots=True)
 class _PartDetection:
     """What a detection covers of one part, placed in that part."""
@@ -625,6 +697,8 @@ class _Detection:
     start: int
     end: int
     score: float
+    # The overlapping detections this one joins, if any.
+    joined: "tuple[_Detection, ...]" = ()
 
 
 def _strictly_contains(outer: _Detection, inner: _Detection) -> bool:
@@ -638,18 +712,26 @@ def _collapse_run(run: Sequence[_Detection]) -> _Detection:
         (detection for detection in run if not any(_strictly_contains(other, detection) for other in run)),
         key=lambda detection: (detection.score, detection.end - detection.start, detection.entity_type),
     )
-    return _Detection(label.entity_type, run[0].start, max(detection.end for detection in run), label.score)
+    return _Detection(
+        label.entity_type,
+        run[0].start,
+        max(detection.end for detection in run),
+        label.score,
+        joined=tuple(run) if len(run) > 1 else (),
+    )
 
 
 class _DetectionFields(Protocol):
     def get(self, key: str, /) -> object: ...
 
 
-def _to_detection(item: _DetectionFields) -> _Detection:
+def _to_detection(item: _DetectionFields, text: str) -> _Detection:
+    end: Final = int_of(item.get("end") or 0)
     return _Detection(
         str(item.get("entity_type")),
         int_of(item.get("start") or 0),
-        int_of(item.get("end") or 0),
+        # An accent or vowel sign belongs to the letter the detection ends on.
+        next((i for i in range(end, len(text)) if not _is_combining(text[i])), max(end, len(text))),
         float_of(item.get("score") or 0.0),
     )
 
@@ -662,7 +744,7 @@ def _analyze_items(
     return analyze_results
 
 
-def _resolve_overlapping_spans(analyze_results: Sequence[_DetectionFields]) -> tuple[_Detection, ...]:
+def _resolve_overlapping_spans(analyze_results: Sequence[_DetectionFields], text: str) -> tuple[_Detection, ...]:
     """
     Collapse each run of overlapping detections into one detection covering the whole run.
 
@@ -672,7 +754,11 @@ def _resolve_overlapping_spans(analyze_results: Sequence[_DetectionFields]) -> t
     a PHONE_NUMBER. Runs come back sorted by start and never overlap.
     """
     detections: Final = sorted(
-        (detection for detection in map(_to_detection, analyze_results) if detection.start < detection.end),
+        (
+            detection
+            for detection in (_to_detection(item, text) for item in analyze_results)
+            if detection.start < detection.end
+        ),
         key=lambda detection: detection.start,
     )
     run_ends: Final = tuple(accumulate((detection.end for detection in detections), max))
@@ -1330,83 +1416,128 @@ class _OPTIONAL_PresidioPIIMasking(CustomGuardrail):
             request_data["metadata"]["pii_tokens"] = {}
         pii_tokens: Final = cast("dict[str, str]", request_data["metadata"]["pii_tokens"])  # cast-ok: this hook's map
 
-        runs: Final = _resolve_overlapping_spans(_analyze_items(analyze_results))
+        runs: Final = _resolve_overlapping_spans(_analyze_items(analyze_results), text)
 
         for run in reversed(runs):
             original = text[run.start : run.end]
-            replacement = self._masked_value(run.entity_type, original, pii_tokens)
+            replacement = self._masked_value(
+                run.entity_type,
+                original,
+                pii_tokens,
+                identifying=tuple(
+                    (part.start - run.start + start, part.start - run.start + end)
+                    for part in run.joined
+                    for start, end in _identifying_spans(part.entity_type, text[part.start : part.end])
+                ),
+            )
             new_text = new_text[: run.start] + replacement + new_text[run.end :]
             masked_entity_count[run.entity_type] = masked_entity_count.get(run.entity_type, 0) + 1
         return new_text
 
     @classmethod
-    def _masked_value(cls, entity_type: str, value: str, pii_tokens: dict[str, str]) -> str:
-        """Return the masked form of one detection and record its tokens in ``pii_tokens``."""
+    def _masked_value(
+        cls,
+        entity_type: str,
+        value: str,
+        pii_tokens: dict[str, str],
+        *,
+        identifying: Sequence[tuple[int, int]] = (),
+    ) -> str:
+        """Return the masked form of one detection and record its tokens in ``pii_tokens``.
+
+        A word in one of the ``identifying`` spans is masked even where this detection takes it for a plain one.
+        """
         plain_words: Final = _PLAIN_NAME_WORDS.get(entity_type)
         if plain_words is not None:
-            pieces: Final = tuple(map(_NAME_WORD_EDGES.fullmatch, re.split(r"(\s+)", value)))
-            plain: Final = _plain_name_words(plain_words, tuple(piece.group(2) if piece else "" for piece in pieces))
+            pieces: Final = tuple(map(_split_word_edges, re.split(r"(\s+)", value)))
+            plain: Final = _plain_name_words(plain_words, tuple(word for _, word, _ in pieces))
             if plain is not None:
                 # A token per word lets "Bluepeak" and "BLUEPEAK Holdings Inc." share one, as their text does.
+                ends: Final = accumulate(len(before + word + after) for before, word, after in pieces)
                 return "".join(
-                    piece.group(0)
-                    if is_plain
-                    else piece.group(1) + cls._name_word_token(entity_type, piece.group(2), pii_tokens) + piece.group(3)
-                    for piece, is_plain in zip(pieces, plain, strict=True)
-                    if piece is not None
+                    before + word + after
+                    if not word
+                    or (
+                        is_plain
+                        and not any(
+                            start < end and end - len(before + word + after) < stop for start, stop in identifying
+                        )
+                    )
+                    else before + cls._name_word_token(entity_type, word, pii_tokens) + after
+                    for (before, word, after), is_plain, end in zip(pieces, plain, ends, strict=True)
                 )
         token: Final = cls._stable_token(entity_type, value, pii_tokens)
         pii_tokens[token] = value
         return token
 
     @classmethod
-    def _with_name_words_spread(cls, texts: Sequence[str], pii_tokens: dict[str, str]) -> list[str]:
-        """Mask every capitalised occurrence of a name word detected anywhere in the request.
+    def _name_word_spreader(cls, pii_tokens: dict[str, str]) -> Callable[[str], str]:
+        """Return what masks every capitalised occurrence of a name word detected anywhere in the request.
 
         The detector misses a name used as a modifier ("the Bluepeak row") that it finds elsewhere in the request.
         """
         types: Final[dict[str, str]] = {}
         for token, value in sorted(pii_tokens.items()):
             match = _NAME_WORD_TOKEN.fullmatch(token)
-            plain = any(
-                value.casefold().replace(".", "") in w.before | w.between | w.after for w in _PLAIN_NAME_WORDS.values()
-            )
-            if (
-                match is not None
-                and sum(map(str.isalpha, value)) >= 3
-                and not plain
-                and not any(map(str.isspace, value))
-            ):
-                types.setdefault(value.casefold(), match.group(1))
+            if match is None or sum(map(str.isalpha, value)) < 3 or any(map(str.isspace, value)):
+                continue
+            bare = value.casefold()
+            if _PLAIN_NAME_WORDS[match.group(1)].may_be_dotted:
+                bare = bare.replace(".", "")
+            if not any(bare in plain.before | plain.between | plain.after for plain in _PLAIN_NAME_WORDS.values()):
+                types.setdefault(_folded(value), match.group(1))
         if not types:
-            return list(texts)
+            return str
         words: Final = re.compile(
-            r"(?<![\w@./])(" + "|".join(map(re.escape, sorted(types, key=len, reverse=True))) + r")(?![\w@])",
-            re.IGNORECASE,
+            r"(?<![\w@./])(" + "|".join(map(re.escape, sorted(types, key=lambda key: (-len(key), key)))) + r")(?![\w@])"
         )
 
-        def masked(match: re.Match[str]) -> str:
-            word: Final = match.group(1)
-            # Lower case is how ordinary words are written ("working capital"); a name is capitalised.
-            if not word[0].isupper():
-                return word
-            return cls._name_word_token(types[word.casefold()], word, pii_tokens)
+        def masked(text: str) -> Iterator[str]:
+            folded, offsets = _folded_with_offsets(text)
+            done = 0  # rebind-ok: where the text not yet yielded starts
+            for match in words.finditer(folded):
+                start, end = match.span() if offsets is None else (offsets.get(match.start()), offsets.get(match.end()))
+                # Lower case is how ordinary words are written ("working capital"); a name is capitalised.
+                if start is None or end is None or text[start:end].islower():
+                    continue
+                yield text[done:start]
+                yield cls._name_word_token(types[match.group()], text[start:end], pii_tokens)
+                done = end
+            yield text[done:]
 
         def spread(text: str) -> str:
             pieces: Final = _ANY_TOKEN.split(text)
-            return "".join(piece if i % 2 else words.sub(masked, piece) for i, piece in enumerate(pieces))
+            # Only a word with a character outside ASCII needs its offsets worked out.
+            return "".join(
+                piece if i % 2 else "".join(chain.from_iterable(map(masked, _NON_ASCII_WORD.split(piece))))
+                for i, piece in enumerate(pieces)
+            )
 
-        return [spread(text) for text in texts]
+        return spread
 
     @staticmethod
     def _name_word_token(entity_type: str, word: str, pii_tokens: dict[str, str]) -> str:
-        """Return the token for one word of a name: its hash ignores type and case, its label keeps the case."""
-        digest: Final = hmac.new(_TOKEN_KEY, f"name\x00{word.casefold()}".encode(), hashlib.sha256).hexdigest()
+        """Return the token for one word of a name: its hash ignores type and case, its label keeps the case.
+
+        A spelling its label does not describe, such as "BluePeak", gets more digits made from that spelling, so a
+        token never depends on which spelling of the request was masked first.
+        """
+        key: Final = _name_key(word)
+        digest: Final = hmac.new(_TOKEN_KEY, f"name\x00{key}".encode(), hashlib.sha256).hexdigest()
         letters: Final = sum(map(str.isalpha, word))
         # Code the model writes may match "BLUEPEAK" exactly, so each spelling restores as written.
-        case: Final = "_UPPER" if letters > 1 and word.isupper() else "_LOWER" if letters > 1 and word.islower() else ""
+        case, usual = (
+            ("_UPPER", key.upper())
+            if letters > 1 and word.isupper()
+            else ("_LOWER", key)
+            if letters > 1 and word.islower()
+            else ("", key.capitalize())
+        )
+        spelling: Final = (
+            "" if word == usual else hmac.new(_TOKEN_KEY, f"spelling\x00{word}".encode(), hashlib.sha256).hexdigest()
+        )
         for length in (6, 10, 16, len(digest)):
-            token = f"<{entity_type}{case}_{digest[:length]}>"
+            token = f"<{entity_type}{case}_{digest[:length]}{spelling[: length + 2]}>"
             if pii_tokens.setdefault(token, word) == word:
                 return token
         raise AssertionError("a full-length digest names one word")
@@ -1669,10 +1800,10 @@ class _OPTIONAL_PresidioPIIMasking(CustomGuardrail):
         detected: Final = await asyncio.gather(*tasks, *argument_tasks)
         metadata: Final = _dict_of(request_data.get("metadata")) or {}
         pii_tokens: Final = cast("dict[str, str]", metadata.get("pii_tokens") or {})  # cast-ok: this hook's map
-        gathered: Final = self._with_name_words_spread(detected, pii_tokens) if output_parse_pii else detected
-        responses: Final = gathered[: len(tasks)]
-        for function, masked in zip(argument_targets, gathered[len(tasks) :], strict=True):
-            function["arguments"] = masked
+        spread: Final = self._name_word_spreader(pii_tokens) if output_parse_pii else str
+        responses: Final = tuple(map(spread, detected[: len(tasks)]))
+        for function, masked in zip(argument_targets, detected[len(tasks) :], strict=True):
+            function["arguments"] = _with_json_text_changed(masked, spread)
 
         for task_idx, r in enumerate(responses):
             mapping = task_mappings[task_idx]

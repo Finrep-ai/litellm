@@ -39,6 +39,7 @@ from litellm.proxy.guardrails.guardrail_hooks.presidio import (
     _classify_completed_frames,
     _coalesce_first_sse_frame,
     _SsePreface,
+    _with_json_text_changed,
 )
 from litellm.proxy.guardrails.guardrail_initializers import initialize_presidio
 from litellm.proxy.policy_engine.pipeline_executor import UndeliverableStreamRewrite
@@ -7555,6 +7556,7 @@ def test_two_spellings_of_one_word_get_two_tokens() -> None:
         pytest.param("ORGANIZATION", "L.L.C.", id="dotted-legal-form"),
         pytest.param("EMAIL_ADDRESS", "priya.nair@bluepeak.example", id="not-a-name"),
         pytest.param("PERSON", "Priya", id="one-word"),
+        pytest.param("PERSON", "\u0936\u0930\u094d\u092e\u093e", id="word-ending-in-a-vowel-sign"),
     ],
 )
 def test_a_value_without_a_plain_word_to_show_is_one_token(entity_type, value) -> None:
@@ -7584,6 +7586,8 @@ def test_only_legal_forms_titles_and_joining_words_stay_visible() -> None:
         pytest.param("ORGANIZATION", "SA Steel Ltd", ("Ltd",), id="legal-form-leading-a-brand"),
         pytest.param("ORGANIZATION", "Holdings Bluepeak", (), id="legal-form-before-the-name"),
         pytest.param("PERSON", "CA Priya Nair Jr.", ("CA", "Jr."), id="title-and-suffix"),
+        pytest.param("PERSON", "Ada J.R.", (), id="initials-that-spell-a-suffix"),
+        pytest.param("ORGANIZATION", "Bluepeak L.L.C.", ("L.L.C.",), id="dotted-legal-form"),
         pytest.param("PERSON", "Priya Ltd", (), id="legal-form-in-a-person"),
         pytest.param("ORGANIZATION", "Bank of the West", ("of", "the"), id="joining-words"),
     ],
@@ -7598,7 +7602,11 @@ def test_plain_words_stay_visible_only_in_their_usual_place(entity_type, value, 
 
 def test_word_tokens_do_not_depend_on_the_order_texts_are_masked() -> None:
     """A request's texts are masked concurrently, so finishing order must not change any token."""
-    values: Final = [("ORGANIZATION", "Bluepeak Holdings Inc."), ("PERSON", "Priya Nair"), ("ORGANIZATION", "BLUEPEAK")]
+    values: Final = [
+        ("ORGANIZATION", "Bluepeak Holdings Inc."),
+        ("PERSON", "Priya Nair"),
+        *(("ORGANIZATION", word) for word in ("BLUEPEAK", "BluePeak", "BluEpeak", "BlUepeak", "BLuepeak")),
+    ]
     forward: Final[dict[str, str]] = {}
     backward: Final[dict[str, str]] = {}
     ahead: Final = [OPTIONAL_PresidioPIIMasking._masked_value(t, v, forward) for t, v in values]
@@ -7639,16 +7647,91 @@ async def test_a_name_word_the_detector_missed_is_masked_wherever_the_request_sh
     assert unmask(out["messages"][3]["content"][0]["text"], tokens) == sent_messages[3]["content"][0]["text"]
 
 
+def _spread_after(entity_type: str, name: str, text: str) -> tuple[str, dict[str, str]]:
+    tokens: Final[dict[str, str]] = {}
+    OPTIONAL_PresidioPIIMasking._masked_value(entity_type, name, tokens)
+    return OPTIONAL_PresidioPIIMasking._name_word_spreader(tokens)(text), tokens
+
+
+@pytest.mark.parametrize(
+    ("name", "text"),
+    [
+        pytest.param("Ipek", "\u0130pek signed", id="dotted-capital-i"),
+        pytest.param("Stra\u00dfe", "Stra\u00dfe signed", id="sharp-s"),
+        pytest.param("Jos\u00e9", "Jose\u0301 signed", id="accent-written-as-its-own-character"),
+        pytest.param("Weiß", "WEISS signed", id="sharp-s-in-capitals"),
+        pytest.param("Ipek", "I\u0307pek signed", id="dot-as-its-own-character"),
+        pytest.param("Dvořák", "Dvořa\u0301k signed", id="one-accent-of-two-as-its-own-character"),
+        pytest.param("Díaz", "Dı\u0301az signed", id="accent-on-a-dotless-i"),
+        pytest.param("김민수", "\u1100\u1175\u11b7\u1106\u1175\u11ab\u1109\u116e signed", id="korean-letters-apart"),
+        pytest.param("M.R.S. Patel", "M.R.S signed", id="initials-that-spell-a-title"),
+        pytest.param("\u5f20\u5c0f\u660e", "\u5f20\u5c0f\u660e signed", id="script-without-capitals"),
+        pytest.param("Bluepeak", r"x = 1\nBluepeak signed", id="after-an-escaped-line-break"),
+    ],
+)
+def test_a_missed_name_is_masked_however_it_is_written(name, text) -> None:
+    """Each of these reached the model or failed the call while the same name was masked elsewhere."""
+    spread, tokens = _spread_after("PERSON", name, text)
+    assert re.search(r"<PERSON_(UPPER_)?[0-9a-f]+> signed$", spread), spread
+    assert OPTIONAL_PresidioPIIMasking._unmask_pii_text(spread, tokens) == text
+
+
+def test_an_escaped_line_break_is_not_read_as_the_first_letter_of_a_name() -> None:
+    """After "\\n", "Ash" was taken for "nAsh", which dropped the line break and named someone else."""
+    tokens: Final[dict[str, str]] = {}
+    ash: Final = OPTIONAL_PresidioPIIMasking._masked_value("PERSON", "Nash Ash", tokens).split()[1]
+    assert OPTIONAL_PresidioPIIMasking._name_word_spreader(tokens)(r"x\nAsh signed") == rf"x\n{ash} signed"
+
+
+@pytest.mark.parametrize(
+    ("name", "arguments", "is_masked"),
+    [
+        pytest.param("Bluepeak", '{"code": "x = 1\\nBluepeak = 2"}', True, id="after-a-line-break"),
+        pytest.param("Bluepeak", '{"q": "\\u0042luepeak"}', True, id="escaped-letter"),
+        pytest.param('Alpha","Beta', '{"one":"Alpha","Beta":42}', False, id="name-that-looks-like-json-syntax"),
+    ],
+)
+def test_spreading_into_tool_arguments_reads_them_as_json(name, arguments, is_masked) -> None:
+    """Changing the raw JSON text missed escaped names and could join two fields into invalid JSON."""
+    tokens: Final[dict[str, str]] = {}
+    OPTIONAL_PresidioPIIMasking._masked_value("ORGANIZATION", name, tokens)
+    spread: Final = OPTIONAL_PresidioPIIMasking._name_word_spreader(tokens)
+    changed: Final = _with_json_text_changed(arguments, spread)
+    assert ("Bluepeak" not in str(json.loads(changed)) and changed != arguments) if is_masked else changed == arguments
+
+
+def test_a_detection_that_stops_before_an_accent_covers_it() -> None:
+    """The accent stayed behind, and the full name was then not recognised where the detector missed it."""
+    guard: Final = OPTIONAL_PresidioPIIMasking(mock_testing=True)
+    request: Final[dict[str, dict[str, dict[str, str]]]] = {"metadata": {}}
+    results: Final = [{"start": 0, "end": 4, "entity_type": "PERSON", "score": 0.9}]
+    masked: Final = guard._finalize_presidio_anonymize_numbered_tokens("Jose\u0301 signed", results, request, {})
+    assert re.fullmatch(r"<PERSON_[0-9a-f]+> signed", masked), masked
+    assert list(request["metadata"]["pii_tokens"].values()) == ["Jose\u0301"]
+
+
+def test_a_plain_word_another_detection_takes_for_a_name_is_masked() -> None:
+    """In "John Holding" the surname looks like a legal form to the company detection that covers it."""
+    guard: Final = OPTIONAL_PresidioPIIMasking(mock_testing=True)
+    text: Final = "John Holding signed"
+    results: Final = [
+        {"start": 0, "end": 12, "entity_type": "ORGANIZATION", "score": 0.9},
+        {"start": 5, "end": 12, "entity_type": "PERSON", "score": 0.8},
+    ]
+    masked: Final = guard._finalize_presidio_anonymize_numbered_tokens(text, results, {"metadata": {}}, {})
+    assert "Holding" not in masked and masked.endswith(" signed")
+
+
 def test_spreading_leaves_lower_case_words_legal_forms_and_tokens_alone() -> None:
     """Lower case is how an ordinary word such as "capital" is written; a missed name is capitalised."""
     tokens: Final[dict[str, str]] = {}
     OPTIONAL_PresidioPIIMasking._masked_value("ORGANIZATION", "Bluepeak Capital Group", tokens)
     OPTIONAL_PresidioPIIMasking._masked_value("ORGANIZATION", "Group", tokens)
     text: Final = "working capital, bluepeak@corp.example, www.bluepeak.example and Group policy"
-    (spread,) = OPTIONAL_PresidioPIIMasking._with_name_words_spread([text], tokens)
-    assert spread == text
-    (spread,) = OPTIONAL_PresidioPIIMasking._with_name_words_spread(["Capital Gains"], tokens)
-    assert spread.endswith(" Gains") and "Capital" not in spread
+    spread: Final = OPTIONAL_PresidioPIIMasking._name_word_spreader(tokens)
+    assert spread(text) == text
+    gains: Final = spread("Capital Gains")
+    assert gains.endswith(" Gains") and "Capital" not in gains
 
 
 def test_partly_overlapping_spans_are_masked_as_one():

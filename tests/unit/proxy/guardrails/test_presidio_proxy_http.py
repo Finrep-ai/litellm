@@ -186,6 +186,18 @@ async def test_a_streamed_masked_chat_is_restored(tmp_path, monkeypatch) -> None
     assert text == f"Hi {_NAME}"
 
 
+async def test_a_name_the_detector_misses_does_not_reach_the_provider(tmp_path, monkeypatch) -> None:
+    """The detector finds the full name only, so the short one is masked by the spread or not at all."""
+    monkeypatch.setattr(f"{__name__}._ORG_PATTERN", re.compile(r"Bluepeak Holdings Inc\."))
+    question: Final = "Bluepeak Holdings Inc. paid 40. Keep only the Bluepeak row."
+    async with _proxy(tmp_path, monkeypatch) as (client, provider):
+        reply = await client.post("/v1/chat/completions", json=_chat([{"role": "user", "content": question}]))
+
+    assert reply.status_code == 200, reply.text
+    assert "bluepeak" not in provider.bodies[-1][1].casefold()
+    assert reply.json()["choices"][0]["message"]["content"] == question
+
+
 async def test_short_and_upper_case_forms_of_a_company_reach_the_provider_linked(tmp_path, monkeypatch) -> None:
     """Fina summed one company as two when its full and short names got unrelated tokens."""
     question: Final = (
