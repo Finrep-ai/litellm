@@ -196,6 +196,12 @@ _PLAIN_NAME_WORDS: Final = MappingProxyType(
 )
 _NAME_WORD_TOKEN: Final = re.compile(r"<(PERSON|ORGANIZATION)(?:_UPPER|_LOWER)?_[0-9a-f]{6,}>")
 _ANY_TOKEN: Final = re.compile(r"(<[A-Z][A-Z_]*_[0-9a-f]{6,}>)")
+# A masked name as a detection leaves it: name-word tokens in a row, then any legal forms. Not "and" or "of",
+# which also join two names ("Corvane and Bluepeak").
+_NAME_WORD_RUN: Final = re.compile(
+    rf"{_NAME_WORD_TOKEN.pattern}(?:[^\S\n]+{_NAME_WORD_TOKEN.pattern})*"
+    r"(?:[^\S\n]+(?i:" + "|".join(sorted(_LEGAL_FORMS, key=len, reverse=True)) + r")\b\.?)*"
+)
 
 
 def _identifying_spans(entity_type: str, value: str) -> tuple[tuple[int, int], ...]:
@@ -256,6 +262,30 @@ def _folded_with_offsets(text: str) -> tuple[str, Mapping[int, int] | None]:
     bounds: Final = tuple(dict.fromkeys((0, *starts, len(spaced))))
     folded: Final = tuple(_folded(spaced[start:end]) for start, end in pairwise(bounds))
     return "".join(folded), MappingProxyType(dict(zip(accumulate(map(len, folded), initial=0), bounds, strict=True)))
+
+
+def _detected_names(
+    masked_texts: Sequence[str], pii_tokens: Mapping[str, str]
+) -> tuple[re.Pattern[str], Mapping[str, str]] | None:
+    """Return a pattern for every detected name of two or more words, matching folded text, and each name word's type."""
+    names: Final[set[tuple[str, ...]]] = set()
+    types: Final[dict[str, str]] = {}
+    for text in masked_texts:
+        for run in _NAME_WORD_RUN.finditer(text):
+            pieces = run.group().split()
+            if len(pieces) < 2:
+                continue
+            names.add(tuple(_folded(pii_tokens.get(piece, piece)) for piece in pieces))
+            for piece in pieces:
+                token = _NAME_WORD_TOKEN.fullmatch(piece)
+                if token is not None and piece in pii_tokens:
+                    types.setdefault(_folded(pii_tokens[piece]), token.group(1))
+    if not names:
+        return None
+    alternatives: Final = (
+        r"\s+".join(map(re.escape, name)) for name in sorted(names, key=lambda name: (-len(name), name))
+    )
+    return re.compile(r"(?<![\w@./])(?:" + "|".join(alternatives) + r")(?![\w@])"), MappingProxyType(types)
 
 
 def _plain_name_words(plain: _PlainNameWords, words: Sequence[str]) -> tuple[bool, ...] | None:
@@ -1471,10 +1501,12 @@ class _OPTIONAL_PresidioPIIMasking(CustomGuardrail):
         return token
 
     @classmethod
-    def _name_word_spreader(cls, pii_tokens: dict[str, str]) -> Callable[[str], str]:
-        """Return what masks every capitalised occurrence of a name word detected anywhere in the request.
+    def _name_word_spreader(cls, pii_tokens: dict[str, str], masked_texts: Sequence[str] = ()) -> Callable[[str], str]:
+        """Return what masks every capitalised occurrence of a name word, and every occurrence of a whole name of two or
+        more words, detected anywhere in the request.
 
-        The detector misses a name used as a modifier ("the Bluepeak row") that it finds elsewhere in the request.
+        The detector misses a name used as a modifier ("the Bluepeak row") or written in lower case ("golden harvest
+        exports") that it finds elsewhere in the request.
         """
         types: Final[dict[str, str]] = {}
         for token, value in sorted(pii_tokens.items()):
@@ -1486,10 +1518,14 @@ class _OPTIONAL_PresidioPIIMasking(CustomGuardrail):
                 bare = bare.replace(".", "")
             if not any(bare in plain.before | plain.between | plain.after for plain in _PLAIN_NAME_WORDS.values()):
                 types.setdefault(_folded(value), match.group(1))
-        if not types:
+        names: Final = _detected_names(masked_texts, pii_tokens)
+        if not types and names is None:
             return str
+        # A name of two-letter words ("Li Na") has no word to spread on its own, only the whole name.
         words: Final = re.compile(
             r"(?<![\w@./])(" + "|".join(map(re.escape, sorted(types, key=lambda key: (-len(key), key)))) + r")(?![\w@])"
+            if types
+            else r"(?!)"
         )
 
         def masked(text: str) -> Iterator[str]:
@@ -1505,8 +1541,35 @@ class _OPTIONAL_PresidioPIIMasking(CustomGuardrail):
                 done = end
             yield text[done:]
 
+        def named(text: str) -> Iterator[str]:
+            if names is None:
+                yield text
+                return
+            pattern, name_types = names
+            folded, offsets = _folded_with_offsets(text)
+            done = 0  # rebind-ok: where the text not yet yielded starts
+            for match in pattern.finditer(folded):
+                start, end = match.span() if offsets is None else (offsets.get(match.start()), offsets.get(match.end()))
+                if start is None or end is None:
+                    continue
+                yield text[done:start]
+                # A whole name is a name in any case; its legal forms stay visible as they do where it was detected.
+                yield re.sub(
+                    r"\S+",
+                    lambda word: (
+                        cls._name_word_token(name_types[_folded(word.group())], word.group(), pii_tokens)
+                        if _folded(word.group()) in name_types
+                        else word.group()
+                    ),
+                    text[start:end],
+                )
+                done = end
+            yield text[done:]
+
         def spread(text: str) -> str:
-            pieces: Final = _ANY_TOKEN.split(text)
+            pieces: Final = _ANY_TOKEN.split(
+                "".join(piece if i % 2 else "".join(named(piece)) for i, piece in enumerate(_ANY_TOKEN.split(text)))
+            )
             # Only a word with a character outside ASCII needs its offsets worked out.
             return "".join(
                 piece if i % 2 else "".join(chain.from_iterable(map(masked, _NON_ASCII_WORD.split(piece))))
@@ -1800,7 +1863,7 @@ class _OPTIONAL_PresidioPIIMasking(CustomGuardrail):
         detected: Final = await asyncio.gather(*tasks, *argument_tasks)
         metadata: Final = _dict_of(request_data.get("metadata")) or {}
         pii_tokens: Final = cast("dict[str, str]", metadata.get("pii_tokens") or {})  # cast-ok: this hook's map
-        spread: Final = self._name_word_spreader(pii_tokens) if output_parse_pii else str
+        spread: Final = self._name_word_spreader(pii_tokens, detected) if output_parse_pii else str
         responses: Final = tuple(map(spread, detected[: len(tasks)]))
         for function, masked in zip(argument_targets, detected[len(tasks) :], strict=True):
             function["arguments"] = _with_json_text_changed(masked, spread)

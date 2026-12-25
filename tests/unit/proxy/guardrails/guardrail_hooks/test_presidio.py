@@ -8019,3 +8019,57 @@ def test_unknown_token_like_text_is_left_alone():
     tokens = {"<PERSON_3fa2c1>": "Priya Nair"}
     text = "Invoice INV_20241231 and <PERSON_000000> stay."
     assert OPTIONAL_PresidioPIIMasking._unmask_pii_text(text, tokens) == text
+
+
+@pytest.mark.asyncio
+async def test_a_whole_name_the_detector_missed_is_masked_in_any_case() -> None:
+    """The detector found "golden harvest exports" in one message and missed it in the next; 1.5% of names leaked so."""
+    guardrail = _restoring_guardrail(pii_entities_config={"PERSON": "MASK", "ORGANIZATION": "MASK"})
+    sent_messages = [
+        {"role": "user", "content": "we spoke to golden harvest exports and Bluepeak Holdings Inc. today."},
+        {"role": "user", "content": "Did golden harvest exports reply? bluepeak holdings inc. did."},
+        {"role": "user", "content": "Use the golden rule, harvest the data and list the exports."},
+    ]
+    data = {"messages": copy.deepcopy(sent_messages), "metadata": {}}
+    detected = {"golden harvest exports": "ORGANIZATION", "Bluepeak Holdings Inc.": "ORGANIZATION"}
+    with _stub_analyzer(guardrail, detected):
+        out = await guardrail.async_pre_call_hook(user_api_key_dict=None, cache=None, data=data, call_type="completion")
+
+    texts = [m["content"] for m in out["messages"]]
+    assert not re.search(r"golden|harvest|exports|bluepeak", " ".join(texts[:2]), re.IGNORECASE), texts
+    assert texts[1].endswith(" Holdings Inc. did.") or texts[1].endswith(" holdings inc. did.")
+    assert texts[2] == sent_messages[2]["content"]
+    unmask = OPTIONAL_PresidioPIIMasking._unmask_pii_text
+    assert [unmask(t, out["metadata"]["pii_tokens"]) for t in texts] == [m["content"] for m in sent_messages]
+
+
+def test_a_whole_name_ends_where_its_detection_did() -> None:
+    """A name ends at "and": "Prime Steel and partners" must not make "prime cost and" look like the company."""
+    tokens: Final[dict[str, str]] = {}
+    masked = OPTIONAL_PresidioPIIMasking._masked_value("ORGANIZATION", "Prime Steel", tokens)
+    corvane = OPTIONAL_PresidioPIIMasking._masked_value("ORGANIZATION", "Corvane LLP", tokens)
+    first_masked: Final = f"{masked} and {corvane}"
+    text: Final = "The prime cost and steel prices rose; prime steel and corvane llp too, and corvane alone."
+    spread = OPTIONAL_PresidioPIIMasking._name_word_spreader(tokens, [first_masked])(text)
+    assert spread.startswith("The prime cost and steel prices rose; ")
+    assert "prime steel" not in spread and "corvane llp" not in spread
+    assert spread.endswith(" too, and corvane alone.")
+    assert OPTIONAL_PresidioPIIMasking._unmask_pii_text(spread, tokens) == text
+
+
+def test_a_whole_name_of_short_words_is_masked_though_its_words_are_not_spread() -> None:
+    """A word under three letters is not spread alone, so "li na" leaked though "Li Na" was found."""
+    tokens: Final[dict[str, str]] = {}
+    masked = OPTIONAL_PresidioPIIMasking._masked_value("PERSON", "Li Na", tokens)
+    spread = OPTIONAL_PresidioPIIMasking._name_word_spreader(tokens, [masked])("li na signed. Li agreed.")
+    assert "li na" not in spread and spread.endswith(" signed. Li agreed.")
+
+
+def test_a_whole_name_with_accents_is_masked_however_they_are_encoded() -> None:
+    """Pasted text may hold "é" as one character or as "e" plus an accent; both must match the detected name."""
+    tokens: Final[dict[str, str]] = {}
+    masked = OPTIONAL_PresidioPIIMasking._masked_value("ORGANIZATION", "Société Générale", tokens)
+    text: Final = "société générale (decomposed: société générale) replied"
+    spread = OPTIONAL_PresidioPIIMasking._name_word_spreader(tokens, [masked])(text)
+    assert not re.search(r"soci|g.?n.?rale", spread, re.IGNORECASE), spread
+    assert OPTIONAL_PresidioPIIMasking._unmask_pii_text(spread, tokens) == text
