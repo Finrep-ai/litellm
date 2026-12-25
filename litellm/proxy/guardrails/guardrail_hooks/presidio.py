@@ -10,6 +10,7 @@
 
 import asyncio
 import copy
+import functools
 import hashlib
 import hmac
 import json
@@ -26,6 +27,7 @@ from collections.abc import (
     AsyncIterator,
     Awaitable,
     Callable,
+    Iterable,
     Iterator,
     Mapping,
     Sequence,
@@ -256,6 +258,93 @@ def _folded_with_offsets(text: str) -> tuple[str, Mapping[int, int] | None]:
     bounds: Final = tuple(dict.fromkeys((0, *starts, len(spaced))))
     folded: Final = tuple(_folded(spaced[start:end]) for start, end in pairwise(bounds))
     return "".join(folded), MappingProxyType(dict(zip(accumulate(map(len, folded), initial=0), bounds, strict=True)))
+
+
+# Where the masking of one request collects the names it detected, for _name_word_spreader. Set and removed by
+# _mask_message_texts, so no other masking path records names.
+_DETECTED_NAMES: Final = "_presidio_detected_names"
+_PARAGRAPH_BREAK: Final = re.compile(r"(\n[^\S\n]*\n)")
+# Offsets take about 200 bytes a character, so text outside ASCII is matched in windows of at most this many.
+_OFFSETS_WINDOW: Final = 20_000
+_WINDOW_CUTS: Final = (re.compile(r"(\n)"), re.compile(r"(?<=[.!?;])(\s+)"), re.compile(r"(\s+)"))
+
+_NameWords: TypeAlias = tuple[tuple[str, str], ...]
+
+
+@dataclass(frozen=True, slots=True)
+class _RecordedNames:
+    """The names one request's masking has detected so far; a client's JSON metadata can never hold one."""
+
+    names: tuple[_NameWords, ...] = ()
+
+
+def _offsets_windows(text: str, cuts: Sequence[re.Pattern[str]] = _WINDOW_CUTS) -> Iterator[str]:
+    """Split text outside ASCII into consecutive windows of at most _OFFSETS_WINDOW characters where it can.
+
+    Each cut is tried in turn (lines, then sentences, then words), and pieces are joined back up to the limit.
+    """
+    if text.isascii() or len(text) <= _OFFSETS_WINDOW or not cuts:
+        yield text
+        return
+    pieces: Final = tuple(chain.from_iterable(_offsets_windows(piece, cuts[1:]) for piece in cuts[0].split(text)))
+    yield from _joined_up_to_limit(pieces)
+
+
+def _joined_up_to_limit(pieces: Sequence[str]) -> Iterator[str]:
+    window_start = 0  # rebind-ok: index of the first piece in the window being built
+    size = 0  # rebind-ok: characters in the window being built
+    for i, piece in enumerate(pieces):
+        if size and size + len(piece) > _OFFSETS_WINDOW:
+            yield "".join(pieces[window_start:i])
+            window_start, size = i, 0
+        size += len(piece)
+    if window_start < len(pieces):
+        yield "".join(pieces[window_start:])
+
+
+def _detected_name(entity_type: str, value: str, masked: str) -> _NameWords:
+    """Return a detection's words, folded, each with its type or "" where it stayed visible; empty if not per word.
+
+    Titles before the first name word and joining words after the last are left out; legal forms may end a name.
+    """
+    words: Final = value.split()
+    pieces: Final = masked.split()
+    if entity_type not in _PLAIN_NAME_WORDS or len(words) != len(pieces):
+        return ()
+    marked: Final = tuple(
+        (_folded(_split_word_edges(word)[1]), entity_type if _NAME_WORD_TOKEN.search(piece) else "")
+        for word, piece in zip(words, pieces, strict=True)
+    )
+    start: Final = next((i for i, (_, kind) in enumerate(marked) if kind), len(marked))
+    end: Final = next(
+        (i for i in range(len(marked), start, -1) if marked[i - 1][1] or marked[i - 1][0].rstrip(".") in _LEGAL_FORMS),
+        start,
+    )
+    return marked[start:end] if end - start >= 2 else ()
+
+
+def _name_variants(name: _NameWords) -> tuple[_NameWords, ...]:
+    """Return the name, and each shorter form of it that drops only legal forms ("Bluepeak Holdings" for "... Inc.")."""
+    return tuple(
+        name[:end] for end in range(len(name), 1, -1) if end == len(name) or not any(kind for _, kind in name[end:])
+    )
+
+
+def _whole_name_key(words: Iterable[str]) -> tuple[str, ...]:
+    """The form a whole name shares with every spelling of it, without the period a legal form may end in."""
+    return tuple(_folded(word).rstrip(".") for word in words)
+
+
+@functools.lru_cache(maxsize=256)
+def _names_pattern(keys: frozenset[tuple[str, ...]]) -> re.Pattern[str]:
+    """Return a pattern for any of these folded names, longest first, with any whitespace between words.
+
+    A word may be followed by a period, so "Inc." matches with or without one.
+    """
+    alternatives: Final = (
+        r"\s+".join(re.escape(word) + r"\.?" for word in key) for key in sorted(keys, key=lambda key: (-len(key), key))
+    )
+    return re.compile(r"(?<![\w@./])(?:" + "|".join(alternatives) + r")(?![\w@])")
 
 
 def _plain_name_words(plain: _PlainNameWords, words: Sequence[str]) -> tuple[bool, ...] | None:
@@ -1414,7 +1503,8 @@ class _OPTIONAL_PresidioPIIMasking(CustomGuardrail):
             request_data["metadata"] = {}
         if "pii_tokens" not in request_data["metadata"]:
             request_data["metadata"]["pii_tokens"] = {}
-        pii_tokens: Final = cast("dict[str, str]", request_data["metadata"]["pii_tokens"])  # cast-ok: this hook's map
+        metadata: Final = cast("dict[object, object]", request_data["metadata"])  # cast-ok: made a dict just above
+        pii_tokens: Final = cast("dict[str, str]", metadata["pii_tokens"])  # cast-ok: this hook's map
 
         runs: Final = _resolve_overlapping_spans(_analyze_items(analyze_results), text)
 
@@ -1432,6 +1522,10 @@ class _OPTIONAL_PresidioPIIMasking(CustomGuardrail):
             )
             new_text = new_text[: run.start] + replacement + new_text[run.end :]
             masked_entity_count[run.entity_type] = masked_entity_count.get(run.entity_type, 0) + 1
+            name = _detected_name(run.entity_type, original, replacement)
+            recorded = metadata.get(_DETECTED_NAMES)
+            if name and isinstance(recorded, _RecordedNames):
+                metadata[_DETECTED_NAMES] = _RecordedNames((*recorded.names, name))
         return new_text
 
     @classmethod
@@ -1471,10 +1565,78 @@ class _OPTIONAL_PresidioPIIMasking(CustomGuardrail):
         return token
 
     @classmethod
-    def _name_word_spreader(cls, pii_tokens: dict[str, str]) -> Callable[[str], str]:
-        """Return what masks every capitalised occurrence of a name word detected anywhere in the request.
+    def _whole_name_masker(
+        cls,
+        pii_tokens: dict[str, str],  # mutable-ok: _name_word_token records each token it makes here
+        names: Iterable[_NameWords],
+    ) -> Callable[[str], str] | None:
+        """Return what masks every occurrence of a whole detected name, in any case, or None if there are none."""
+        # Keyed by its words, each whole name keeps the type its detection gave each word, or "" for a visible one.
+        whole: Final = MappingProxyType(
+            {
+                _whole_name_key(word for word, _ in variant): variant
+                for variant in chain.from_iterable(map(_name_variants, names))
+            }
+        )
+        whole_words: Final = tuple((key, frozenset(re.findall(r"\w+", " ".join(key)))) for key in whole)
+        whole_words_of: Final = MappingProxyType(dict(whole_words))
+        if not whole:
+            return None
 
-        The detector misses a name used as a modifier ("the Bluepeak row") that it finds elsewhere in the request.
+        def named(text: str, here: frozenset[tuple[str, ...]]) -> Iterator[str]:
+            # Offsets cost memory for every character, so only a paragraph holding all of a name's words gets them.
+            for paragraph in chain.from_iterable(map(_offsets_windows, _PARAGRAPH_BREAK.split(text))):
+                present = frozenset(re.findall(r"\w+", _folded(_ESCAPED_SPACE.sub(" ", paragraph))))
+                keys = frozenset(key for key in here if whole_words_of[key] <= present)
+                if keys:
+                    yield from named_in(paragraph, keys)
+                else:
+                    yield paragraph
+
+        def named_in(text: str, keys: frozenset[tuple[str, ...]]) -> Iterator[str]:
+            folded, offsets = _folded_with_offsets(text)
+            done = 0  # rebind-ok: where the text not yet yielded starts
+            for match in _names_pattern(keys).finditer(folded):
+                start, end = match.span() if offsets is None else (offsets.get(match.start()), offsets.get(match.end()))
+                found = (
+                    whole.get(_whole_name_key(text[start:end].split()))
+                    if start is not None and end is not None
+                    else None
+                )
+                if start is None or end is None or found is None:
+                    continue
+                yield text[done:start]
+                # A whole name is a name in any case; its visible words stay as written, as where it was detected.
+                yield "".join(
+                    piece if not piece.strip() or not kind else cls._name_word_token(kind, piece, pii_tokens)
+                    for piece, kind in zip(
+                        re.split(r"(\s+)", text[start:end]),
+                        chain.from_iterable((kind, "") for _, kind in found),
+                        strict=False,
+                    )
+                )
+                done = end
+            yield text[done:]
+
+        def masked(text: str) -> str:
+            # A missed name is still in the text word for word; one alternation over every name took seconds.
+            present: Final = frozenset(re.findall(r"\w+", _folded(_ESCAPED_SPACE.sub(" ", text))))
+            here: Final = frozenset(key for key, words in whole_words if words <= present)
+            if not here:
+                return text
+            return "".join(
+                piece if i % 2 else "".join(named(piece, here)) for i, piece in enumerate(_ANY_TOKEN.split(text))
+            )
+
+        return masked
+
+    @classmethod
+    def _name_word_spreader(cls, pii_tokens: dict[str, str], names: Iterable[_NameWords] = ()) -> Callable[[str], str]:
+        """Return what masks every capitalised occurrence of a name word, and every occurrence of a whole name of two or
+        more words, detected anywhere in the request.
+
+        The detector misses a name used as a modifier ("the Bluepeak row") or written in lower case ("golden harvest
+        exports") that it finds elsewhere in the request. ``names`` are the request's detections, from _detected_name.
         """
         types: Final[dict[str, str]] = {}
         for token, value in sorted(pii_tokens.items()):
@@ -1486,10 +1648,14 @@ class _OPTIONAL_PresidioPIIMasking(CustomGuardrail):
                 bare = bare.replace(".", "")
             if not any(bare in plain.before | plain.between | plain.after for plain in _PLAIN_NAME_WORDS.values()):
                 types.setdefault(_folded(value), match.group(1))
-        if not types:
+        named: Final = cls._whole_name_masker(pii_tokens, names)
+        if not types and named is None:
             return str
+        # A name of two-letter words ("Li Na") has no word to spread on its own, only the whole name.
         words: Final = re.compile(
             r"(?<![\w@./])(" + "|".join(map(re.escape, sorted(types, key=lambda key: (-len(key), key)))) + r")(?![\w@])"
+            if types
+            else r"(?!)"
         )
 
         def masked(text: str) -> Iterator[str]:
@@ -1506,7 +1672,7 @@ class _OPTIONAL_PresidioPIIMasking(CustomGuardrail):
             yield text[done:]
 
         def spread(text: str) -> str:
-            pieces: Final = _ANY_TOKEN.split(text)
+            pieces: Final = _ANY_TOKEN.split(text if named is None else named(text))
             # Only a word with a character outside ASCII needs its offsets worked out.
             return "".join(
                 piece if i % 2 else "".join(chain.from_iterable(map(masked, _NON_ASCII_WORD.split(piece))))
@@ -1749,6 +1915,10 @@ class _OPTIONAL_PresidioPIIMasking(CustomGuardrail):
                 message="This guardrail cannot mask non-text message parts",
                 should_wrap_with_default_message=False,
             )
+        metadata: Final = _dict_of(request_data.get("metadata")) or {}
+        request_data["metadata"] = metadata  # rebind-ok: the masking records its tokens and names here
+        # Starts empty whatever the client sent; masking each detection adds its name.
+        metadata[_DETECTED_NAMES] = _RecordedNames()
         tasks: Final = list[Awaitable[str]]()
         task_mappings: list[MessageTextSlot] = []
         masked_arguments: Final = self._pii_masker(output_parse_pii, presidio_config, request_data).json
@@ -1797,10 +1967,13 @@ class _OPTIONAL_PresidioPIIMasking(CustomGuardrail):
                 )
                 task_mappings.extend((msg_idx, content_idx, "style") for content_idx, _ in styles)
 
-        detected: Final = await asyncio.gather(*tasks, *argument_tasks)
-        metadata: Final = _dict_of(request_data.get("metadata")) or {}
+        try:
+            detected: Final = await asyncio.gather(*tasks, *argument_tasks)
+        finally:
+            recorded: Final = metadata.pop(_DETECTED_NAMES, None)
+        names: Final = recorded.names if isinstance(recorded, _RecordedNames) else ()
         pii_tokens: Final = cast("dict[str, str]", metadata.get("pii_tokens") or {})  # cast-ok: this hook's map
-        spread: Final = self._name_word_spreader(pii_tokens) if output_parse_pii else str
+        spread: Final = self._name_word_spreader(pii_tokens, names) if output_parse_pii else str
         responses: Final = tuple(map(spread, detected[: len(tasks)]))
         for function, masked in zip(argument_targets, detected[len(tasks) :], strict=True):
             function["arguments"] = _with_json_text_changed(masked, spread)
@@ -2079,12 +2252,15 @@ class _OPTIONAL_PresidioPIIMasking(CustomGuardrail):
         pii_tokens: Final = metadata.get("pii_tokens", {})
         if not pii_tokens:
             verbose_proxy_logger.debug("No pii_tokens found in request_data['metadata'] — nothing to unmask")
+        return self._unmasker(pii_tokens)
 
+    @classmethod
+    def _unmasker(cls, pii_tokens: dict[str, str]) -> _PiiProcessor:  # mutable-ok: _unmask_pii_text takes a dict
         async def unmasked_text(text: str) -> str:
-            return self._unmask_pii_text(text, pii_tokens)
+            return cls._unmask_pii_text(text, pii_tokens)
 
         async def unmasked_parts(parts: Sequence[_TextPart]) -> tuple[str, ...]:
-            return tuple(self._unmask_pii_text(part.text, pii_tokens) for part in parts)
+            return tuple(cls._unmask_pii_text(part.text, pii_tokens) for part in parts)
 
         return _PiiProcessor(unmasked_text, unmasked_parts)
 
@@ -2534,19 +2710,24 @@ class _OPTIONAL_PresidioPIIMasking(CustomGuardrail):
         metadata: Final = (request_data.get("metadata") or {}) if request_data else {}
         pii_tokens: Final = metadata.get("pii_tokens", {})
 
-        if input_type == "response" and (
+        restores: Final = input_type == "response" and bool(
             self._callback_role == "restore"
             or (self._callback_role is None and not self.apply_to_output and pii_tokens)
-        ):
-            return {**inputs, "texts": [self._unmask_pii_text(text, pii_tokens) for text in texts]}
-
-        masker: Final = self._pii_masker(self.output_parse_pii, None, request_data)
-        scanned: Final[GenericGuardrailAPIInputs] = {**inputs, "texts": [await masker.text(text) for text in texts]}
+        )
+        processor: Final = (
+            self._unmasker(pii_tokens) if restores else self._pii_masker(self.output_parse_pii, None, request_data)
+        )
+        # A structured reply is JSON, so a restored value is escaped, as the native response path does.
+        process_text: Final = processor.json if restores else processor.text
+        scanned: Final[GenericGuardrailAPIInputs] = {**inputs, "texts": [await process_text(text) for text in texts]}
         tool_calls: Final = inputs.get("tool_calls")
-        masks_tool_calls: Final = bool(self.pii_entities_config) if input_type == "request" else self.mask_tool_calls
-        if not masks_tool_calls or not tool_calls:
+        # A tool call the model makes names the client too; left masked, the tool would look up a placeholder.
+        handles_tool_calls: Final = restores or (
+            bool(self.pii_entities_config) if input_type == "request" else self.mask_tool_calls
+        )
+        if not handles_tool_calls or not tool_calls:
             return scanned
-        scanned_tool_calls: Final = [await _processed_tool_call(call, masker.json) for call in tool_calls]
+        scanned_tool_calls: Final = [await _processed_tool_call(call, processor.json) for call in tool_calls]
         return {
             **scanned,
             "tool_calls": cast(  # cast-ok: each call keeps the type it came in as

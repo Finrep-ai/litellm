@@ -81,15 +81,23 @@ class _Provider:
                 await stream.write(b"data: [DONE]\n\n")
                 await stream.write_eof()
                 return stream
+            # Given tools, it also calls the first one with the text, as a model passes a name to a lookup.
+            calls: Final = [
+                {
+                    "id": "t1",
+                    "type": "function",
+                    "function": {"name": tool["function"]["name"], "arguments": json.dumps({"q": echo})},
+                }
+                for tool in body.get("tools", [])[:1]
+            ]
+            message: Final = {"role": "assistant", "content": echo, **({"tool_calls": calls} if calls else {})}
             return web.json_response(
                 {
                     "id": "c1",
                     "object": "chat.completion",
                     "created": 1,
                     "model": "fake",
-                    "choices": [
-                        {"index": 0, "message": {"role": "assistant", "content": echo}, "finish_reason": "stop"}
-                    ],
+                    "choices": [{"index": 0, "message": message, "finish_reason": "tool_calls" if calls else "stop"}],
                     "usage": {"prompt_tokens": 1, "completion_tokens": 1, "total_tokens": 2},
                 }
             )
@@ -216,6 +224,21 @@ async def test_short_and_upper_case_forms_of_a_company_reach_the_provider_linked
         f"<ORGANIZATION_{word[1]}> paid 60. Total for <ORGANIZATION_{word[1]}>?"
     )
     assert reply.json()["choices"][0]["message"]["content"] == question
+
+
+async def test_a_tool_call_in_the_reply_comes_back_restored(tmp_path, monkeypatch) -> None:
+    """A tool the model calls with a masked name would look up the placeholder, not the client."""
+    tools: Final = [{"type": "function", "function": {"name": "lookup", "parameters": {"type": "object"}}}]
+    async with _proxy(tmp_path, monkeypatch) as (client, provider):
+        reply = await client.post(
+            "/v1/chat/completions", json=_chat([{"role": "user", "content": f"Find {_NAME}"}], tools=tools)
+        )
+
+    assert reply.status_code == 200, reply.text
+    assert provider.bodies and not provider.saw_the_name()
+    message: Final = reply.json()["choices"][0]["message"]
+    assert message["content"] == f"Find {_NAME}"
+    assert json.loads(message["tool_calls"][0]["function"]["arguments"]) == {"q": f"Find {_NAME}"}
 
 
 @pytest.mark.parametrize(
