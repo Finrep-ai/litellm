@@ -8021,64 +8021,149 @@ def test_unknown_token_like_text_is_left_alone():
     assert OPTIONAL_PresidioPIIMasking._unmask_pii_text(text, tokens) == text
 
 
+async def _masked_by_hook(texts: Sequence[str], detected: Mapping[str, str]) -> tuple[list[str], dict[str, str]]:
+    """Mask one user message per text through the pre-call hook, the analyzer finding exactly ``detected``."""
+    guardrail = _restoring_guardrail(pii_entities_config={"PERSON": "MASK", "ORGANIZATION": "MASK"})
+    data = {"messages": [{"role": "user", "content": text} for text in texts], "metadata": {}}
+    with _stub_analyzer(guardrail, dict(detected)):
+        out = await guardrail.async_pre_call_hook(user_api_key_dict=None, cache=None, data=data, call_type="completion")
+    tokens = out["metadata"]["pii_tokens"]
+    masked = [m["content"] for m in out["messages"]]
+    unmask = OPTIONAL_PresidioPIIMasking._unmask_pii_text
+    assert [unmask(text, tokens) for text in masked] == list(texts)
+    return masked, tokens
+
+
+def _word(kind: str, word: str) -> str:
+    return OPTIONAL_PresidioPIIMasking._name_word_token(kind, word, {})
+
+
 @pytest.mark.asyncio
 async def test_a_whole_name_the_detector_missed_is_masked_in_any_case() -> None:
-    """The detector found "golden harvest exports" in one message and missed it in the next; 1.5% of names leaked so."""
-    guardrail = _restoring_guardrail(pii_entities_config={"PERSON": "MASK", "ORGANIZATION": "MASK"})
-    sent_messages = [
-        {"role": "user", "content": "we spoke to golden harvest exports and Bluepeak Holdings Inc. today."},
-        {"role": "user", "content": "Did golden harvest exports reply? bluepeak holdings inc. did."},
-        {"role": "user", "content": "Use the golden rule, harvest the data and list the exports."},
-    ]
-    data = {"messages": copy.deepcopy(sent_messages), "metadata": {}}
-    detected = {"golden harvest exports": "ORGANIZATION", "Bluepeak Holdings Inc.": "ORGANIZATION"}
-    with _stub_analyzer(guardrail, detected):
-        out = await guardrail.async_pre_call_hook(user_api_key_dict=None, cache=None, data=data, call_type="completion")
-
-    texts = [m["content"] for m in out["messages"]]
-    assert not re.search(r"golden|harvest|exports|bluepeak", " ".join(texts[:2]), re.IGNORECASE), texts
-    assert texts[1].endswith(" Holdings Inc. did.") or texts[1].endswith(" holdings inc. did.")
-    assert texts[2] == sent_messages[2]["content"]
-    unmask = OPTIONAL_PresidioPIIMasking._unmask_pii_text
-    assert [unmask(t, out["metadata"]["pii_tokens"]) for t in texts] == [m["content"] for m in sent_messages]
+    """The analyzer found "golden harvest exports" in one message and missed the same words in the next."""
+    masked, _ = await _masked_by_hook(
+        [
+            "We spoke to Golden Harvest Exports today.",
+            "Did golden harvest exports reply?",
+            "Use the golden rule, harvest the data and list the exports.",
+        ],
+        {"Golden Harvest Exports": "ORGANIZATION"},
+    )
+    company = " ".join(_word("ORGANIZATION", word) for word in ("golden", "harvest", "exports"))
+    assert masked[1] == f"Did {company} reply?"
+    assert masked[2] == "Use the golden rule, harvest the data and list the exports."
 
 
-def test_a_whole_name_ends_where_its_detection_did() -> None:
-    """A name ends at "and": "Prime Steel and partners" must not make "prime cost and" look like the company."""
-    tokens: Final[dict[str, str]] = {}
-    masked = OPTIONAL_PresidioPIIMasking._masked_value("ORGANIZATION", "Prime Steel", tokens)
-    corvane = OPTIONAL_PresidioPIIMasking._masked_value("ORGANIZATION", "Corvane LLP", tokens)
-    first_masked: Final = f"{masked} and {corvane}"
-    text: Final = "The prime cost and steel prices rose; prime steel and corvane llp too, and corvane alone."
-    spread = OPTIONAL_PresidioPIIMasking._name_word_spreader(tokens, [first_masked])(text)
-    assert spread.startswith("The prime cost and steel prices rose; ")
-    assert "prime steel" not in spread and "corvane llp" not in spread
-    assert spread.endswith(" too, and corvane alone.")
-    assert OPTIONAL_PresidioPIIMasking._unmask_pii_text(spread, tokens) == text
+@pytest.mark.asyncio
+async def test_a_whole_name_matches_across_any_whitespace_and_without_its_legal_form() -> None:
+    """A name is often repeated without "Inc." or its period, or broken over a line in a table."""
+    masked, _ = await _masked_by_hook(
+        [
+            "Bluepeak Holdings Inc. paid Prime Steel.",
+            "bluepeak holdings reported; bluepeak holdings inc report; prime\nsteel too",
+        ],
+        {"Bluepeak Holdings Inc.": "ORGANIZATION", "Prime Steel": "ORGANIZATION"},
+    )
+    bluepeak, prime, steel = (_word("ORGANIZATION", w) for w in ("bluepeak", "prime", "steel"))
+    assert masked[1] == f"{bluepeak} holdings reported; {bluepeak} holdings inc report; {prime}\n{steel} too"
 
 
-def test_a_whole_name_of_short_words_is_masked_though_its_words_are_not_spread() -> None:
-    """A word under three letters is not spread alone, so "li na" leaked though "Li Na" was found."""
-    tokens: Final[dict[str, str]] = {}
-    masked = OPTIONAL_PresidioPIIMasking._masked_value("PERSON", "Li Na", tokens)
-    spread = OPTIONAL_PresidioPIIMasking._name_word_spreader(tokens, [masked])("li na signed. Li agreed.")
-    assert "li na" not in spread and spread.endswith(" signed. Li agreed.")
+@pytest.mark.asyncio
+async def test_names_detected_side_by_side_are_not_one_name() -> None:
+    """Two people detected one after the other must not turn "will power" into a name."""
+    masked, _ = await _masked_by_hook(["Will Power", "This will power a fan."], {"Will": "PERSON", "Power": "PERSON"})
+    assert masked[1] == "This will power a fan."
 
 
-def test_a_whole_name_with_accents_is_masked_however_they_are_encoded() -> None:
+@pytest.mark.asyncio
+async def test_each_word_of_a_whole_name_keeps_the_type_its_own_detection_gave_it() -> None:
+    """A word that is a surname in one name and a legal form in another must stay a legal form in the second."""
+    masked, _ = await _masked_by_hook(
+        ["John Holding met Testco Holding.", "testco holding paid."],
+        {"John Holding": "PERSON", "Testco Holding": "ORGANIZATION"},
+    )
+    assert masked[1] == f"{_word('ORGANIZATION', 'testco')} holding paid."
+
+
+@pytest.mark.asyncio
+async def test_a_whole_name_of_short_words_is_masked_though_its_words_are_not_spread() -> None:
+    """A word under three letters is not spread alone, so "li na" stayed readable though "Li Na" was found."""
+    masked, _ = await _masked_by_hook(["Li Na signed.", "li na agreed. Li left."], {"Li Na": "PERSON"})
+    assert masked[1] == f"{_word('PERSON', 'li')} {_word('PERSON', 'na')} agreed. Li left."
+
+
+@pytest.mark.asyncio
+async def test_a_whole_name_with_accents_is_masked_however_they_are_encoded() -> None:
     """Pasted text may hold "é" as one character or as "e" plus an accent; both must match the detected name."""
-    tokens: Final[dict[str, str]] = {}
-    masked = OPTIONAL_PresidioPIIMasking._masked_value("ORGANIZATION", "Société Générale", tokens)
-    text: Final = "société générale (decomposed: société générale) replied"
-    spread = OPTIONAL_PresidioPIIMasking._name_word_spreader(tokens, [masked])(text)
-    assert not re.search(r"soci|g.?n.?rale", spread, re.IGNORECASE), spread
-    assert OPTIONAL_PresidioPIIMasking._unmask_pii_text(spread, tokens) == text
+    masked, _ = await _masked_by_hook(
+        ["Sôlvane Énergie signed.", "sôlvane énergie and sôlvane énergie replied"],
+        {"Sôlvane Énergie": "ORGANIZATION"},
+    )
+    assert not re.search(r"lvane|nergie", masked[1]), masked[1]
 
 
-def test_a_whole_name_after_an_escaped_line_break_is_masked() -> None:
+@pytest.mark.asyncio
+async def test_a_whole_name_after_an_escaped_line_break_is_masked() -> None:
     """Text can carry a line break as the two characters backslash and n, right before a name."""
-    tokens: Final[dict[str, str]] = {}
-    masked = OPTIONAL_PresidioPIIMasking._masked_value("ORGANIZATION", "Golden Harvest Exports", tokens)
-    text: Final = "Notes:\\ngolden harvest exports paid."
-    spread = OPTIONAL_PresidioPIIMasking._name_word_spreader(tokens, [masked])(text)
-    assert "golden" not in spread and spread.startswith("Notes:\\n<ORGANIZATION_LOWER_")
+    masked, _ = await _masked_by_hook(
+        ["Golden Harvest Exports paid.", "Notes:\\ngolden harvest exports paid."],
+        {"Golden Harvest Exports": "ORGANIZATION"},
+    )
+    company = " ".join(_word("ORGANIZATION", word) for word in ("golden", "harvest", "exports"))
+    assert masked[1] == f"Notes:\\n{company} paid."
+
+
+@pytest.mark.asyncio
+async def test_a_client_cannot_plant_names_to_mask_through_its_metadata() -> None:
+    """The names to spread come only from this request's detections, never from what the client sent."""
+    guardrail = _restoring_guardrail(pii_entities_config={"PERSON": "MASK", "ORGANIZATION": "MASK"})
+    planted = ((("prime", "ORGANIZATION"), ("cost", "ORGANIZATION")),)
+    data = {
+        "messages": [{"role": "user", "content": "the prime cost rose"}],
+        "metadata": {"_presidio_detected_names": planted},
+    }
+    with _stub_analyzer(guardrail, {}):
+        out = await guardrail.async_pre_call_hook(user_api_key_dict=None, cache=None, data=data, call_type="completion")
+    assert out["messages"][0]["content"] == "the prime cost rose"
+    assert "_presidio_detected_names" not in out["metadata"]
+
+
+@pytest.mark.asyncio
+async def test_the_restore_callback_restores_tool_calls_and_keeps_json_valid() -> None:
+    """The restore callback the proxy registers left tool arguments masked and broke JSON on a quote in a name."""
+    guardrail = OPTIONAL_PresidioPIIMasking(mock_testing=True, output_parse_pii=True, _callback_role="restore")
+    tokens = {"<PERSON_abcdef>": 'Jo"Ann'}
+    call = {"id": "t1", "type": "function", "function": {"name": "f", "arguments": '{"who": "<PERSON_abcdef>"}'}}
+    out = await guardrail.apply_guardrail(
+        {"texts": ['{"who": "<PERSON_abcdef>"}'], "tool_calls": [call]},
+        {"metadata": {"pii_tokens": tokens}},
+        "response",
+    )
+    assert json.loads(out["texts"][0]) == {"who": 'Jo"Ann'}
+    assert json.loads(out["tool_calls"][0]["function"]["arguments"]) == {"who": 'Jo"Ann'}
+
+
+@pytest.mark.asyncio
+async def test_a_whole_name_in_a_very_long_paragraph_with_accents_is_masked() -> None:
+    """Offsets for text outside ASCII are built in windows, so a long paragraph must still have its names found."""
+    filler = "Résumé of the café ledger was reviewed.\n" * 2000
+    masked, _ = await _masked_by_hook(
+        ["Golden Harvest Exports paid.", f"{filler}golden harvest exports paid.\n{filler}"],
+        {"Golden Harvest Exports": "ORGANIZATION"},
+    )
+    company = " ".join(_word("ORGANIZATION", word) for word in ("golden", "harvest", "exports"))
+    assert masked[1] == f"{filler}{company} paid.\n{filler}"
+
+
+@pytest.mark.parametrize(
+    "text",
+    ["Résumé café. " * 5000, "é" * 50_000, ("Résumé café\n" * 3000) + "x" * 30_000, "short é text"],
+    ids=["sentences", "no-cut", "long-ascii-line", "short"],
+)
+def test_offsets_windows_cover_the_text_in_order_and_stay_small_where_they_can(text: str) -> None:
+    """The windows must rebuild the text exactly, and only a run with nowhere to cut may pass the limit."""
+    from litellm.proxy.guardrails.guardrail_hooks.presidio import _OFFSETS_WINDOW, _offsets_windows
+
+    windows = list(_offsets_windows(text))
+    assert "".join(windows) == text
+    assert all(len(window) <= _OFFSETS_WINDOW or window.isascii() or " " not in window for window in windows)
