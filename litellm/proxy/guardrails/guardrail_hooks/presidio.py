@@ -10,6 +10,7 @@
 
 import asyncio
 import copy
+import functools
 import hashlib
 import hmac
 import json
@@ -266,8 +267,8 @@ def _folded_with_offsets(text: str) -> tuple[str, Mapping[int, int] | None]:
 
 def _detected_names(
     masked_texts: Sequence[str], pii_tokens: Mapping[str, str]
-) -> tuple[re.Pattern[str], Mapping[str, str]] | None:
-    """Return a pattern for every detected name of two or more words, matching folded text, and each name word's type."""
+) -> tuple[frozenset[tuple[str, ...]], Mapping[str, str]]:
+    """Return every detected name of two or more words, folded, and the type of each of its name words."""
     names: Final[set[tuple[str, ...]]] = set()
     types: Final[dict[str, str]] = {}
     for text in masked_texts:
@@ -280,12 +281,16 @@ def _detected_names(
                 token = _NAME_WORD_TOKEN.fullmatch(piece)
                 if token is not None and piece in pii_tokens:
                     types.setdefault(_folded(pii_tokens[piece]), token.group(1))
-    if not names:
-        return None
+    return frozenset(names), MappingProxyType(types)
+
+
+@functools.lru_cache(maxsize=256)
+def _names_pattern(names: frozenset[tuple[str, ...]]) -> re.Pattern[str]:
+    """Return a pattern matching any of these folded names, longest first, with whitespace of any kind between words."""
     alternatives: Final = (
         r"\s+".join(map(re.escape, name)) for name in sorted(names, key=lambda name: (-len(name), name))
     )
-    return re.compile(r"(?<![\w@./])(?:" + "|".join(alternatives) + r")(?![\w@])"), MappingProxyType(types)
+    return re.compile(r"(?<![\w@./])(?:" + "|".join(alternatives) + r")(?![\w@])")
 
 
 def _plain_name_words(plain: _PlainNameWords, words: Sequence[str]) -> tuple[bool, ...] | None:
@@ -1518,8 +1523,8 @@ class _OPTIONAL_PresidioPIIMasking(CustomGuardrail):
                 bare = bare.replace(".", "")
             if not any(bare in plain.before | plain.between | plain.after for plain in _PLAIN_NAME_WORDS.values()):
                 types.setdefault(_folded(value), match.group(1))
-        names: Final = _detected_names(masked_texts, pii_tokens)
-        if not types and names is None:
+        names, name_types = _detected_names(masked_texts, pii_tokens)
+        if not types and not names:
             return str
         # A name of two-letter words ("Li Na") has no word to spread on its own, only the whole name.
         words: Final = re.compile(
@@ -1541,14 +1546,15 @@ class _OPTIONAL_PresidioPIIMasking(CustomGuardrail):
                 done = end
             yield text[done:]
 
-        def named(text: str) -> Iterator[str]:
-            if names is None:
+        name_words: Final = tuple((name, frozenset(re.findall(r"\w+", " ".join(name)))) for name in names)
+
+        def named(text: str, here: frozenset[tuple[str, ...]]) -> Iterator[str]:
+            if not here:
                 yield text
                 return
-            pattern, name_types = names
             folded, offsets = _folded_with_offsets(text)
             done = 0  # rebind-ok: where the text not yet yielded starts
-            for match in pattern.finditer(folded):
+            for match in _names_pattern(here).finditer(folded):
                 start, end = match.span() if offsets is None else (offsets.get(match.start()), offsets.get(match.end()))
                 if start is None or end is None:
                     continue
@@ -1567,8 +1573,15 @@ class _OPTIONAL_PresidioPIIMasking(CustomGuardrail):
             yield text[done:]
 
         def spread(text: str) -> str:
+            # A missed name is still in the text word for word; one alternation over every name took seconds.
+            present: Final = (
+                frozenset(re.findall(r"\w+", _folded(_ESCAPED_SPACE.sub(" ", text)))) if names else frozenset()
+            )
+            here: Final = frozenset(name for name, words in name_words if words <= present)
             pieces: Final = _ANY_TOKEN.split(
-                "".join(piece if i % 2 else "".join(named(piece)) for i, piece in enumerate(_ANY_TOKEN.split(text)))
+                "".join(
+                    piece if i % 2 else "".join(named(piece, here)) for i, piece in enumerate(_ANY_TOKEN.split(text))
+                )
             )
             # Only a word with a character outside ASCII needs its offsets worked out.
             return "".join(

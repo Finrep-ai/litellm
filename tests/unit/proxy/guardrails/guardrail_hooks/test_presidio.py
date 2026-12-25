@@ -8073,3 +8073,12 @@ def test_a_whole_name_with_accents_is_masked_however_they_are_encoded() -> None:
     spread = OPTIONAL_PresidioPIIMasking._name_word_spreader(tokens, [masked])(text)
     assert not re.search(r"soci|g.?n.?rale", spread, re.IGNORECASE), spread
     assert OPTIONAL_PresidioPIIMasking._unmask_pii_text(spread, tokens) == text
+
+
+def test_a_whole_name_after_an_escaped_line_break_is_masked() -> None:
+    """Text can carry a line break as the two characters backslash and n, right before a name."""
+    tokens: Final[dict[str, str]] = {}
+    masked = OPTIONAL_PresidioPIIMasking._masked_value("ORGANIZATION", "Golden Harvest Exports", tokens)
+    text: Final = "Notes:\\ngolden harvest exports paid."
+    spread = OPTIONAL_PresidioPIIMasking._name_word_spreader(tokens, [masked])(text)
+    assert "golden" not in spread and spread.startswith("Notes:\\n<ORGANIZATION_LOWER_")
